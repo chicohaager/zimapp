@@ -174,7 +174,7 @@ export ZIMA_PASS='…'
 # compose URL → ZimaOS app (the main path)
 python3 zimapp.py convert \
     https://github.com/immich-app/immich/blob/main/docker/docker-compose.yml \
-    --name immich --title "Immich" --category Photography \
+    --name immich --title "Immich" --category Media \
     --icon "https://cdn.jsdelivr.net/gh/selfhst/icons/svg/immich.svg" -o immich.yml
 # (icon.casaos.io has no immich.png — measured 404 on 2026-07-21. The web UI
 #  looks an icon up automatically; on the CLI, check the URL before using it.)
@@ -260,16 +260,24 @@ says so every time rather than quietly leaving it out.
 ### After the install
 
 `install` does not stop at the API's "accepted". It polls the app grid until the
-app reports `running`, then waits for the port to answer with something other
-than a 5xx, and — if a blueprint of that name exists — runs its expectations:
+app reports `running`, then waits for **the URL the tile actually opens** —
+`scheme://host:port_map` plus `x-casaos.index` — to answer with something other
+than a 5xx, and, if a blueprint of that name exists, runs its expectations:
 
 ```text
 Waiting for the app (HTTP 200 means accepted, not done)…
   t+   0s  not in the grid yet
   t+   3s  running
   [ok  ] app in the grid — status 'running' after 3s
-  [ok  ] answers at http://192.168.10.100:8790 — HTTP 200
+  [ok  ] the tile opens http://192.168.10.100:8790/ — HTTP 200
 ```
+
+It used to probe the bare port, which is a different thing from what it claimed.
+Ubooquity answers `500 Could not find matching provider (wrong URL)` at `/` and
+`200` at `/ubooquity/` — so probing the root reports a healthy app as broken
+when the index is set correctly, and, with the form's default `index: /`, a
+green port next to a tile that opens a Jetty error page. Both directions were
+measured on a real install on 2026-08-16.
 
 When something fails, the check names the cause instead of the symptom:
 
@@ -278,7 +286,8 @@ When something fails, the check names the cause instead of the symptom:
 | app never appears | which referenced images are missing on the host (and that `uninstall` deleted them) |
 | port unreachable, ZFW active | open the port, then `zfw apply` **and** `zfw commit` — without apply the rule does nothing (§13.2.2) |
 | port unreachable, no ZFW | not the firewall — check `docker logs` |
-| port open, but 5xx behind it | neither firewall nor missing container: the webserver answers, the app behind it does not |
+| port open, but 5xx behind it | neither firewall nor missing container — and it names **both** candidates, because from there they cannot be told apart: the app behind the webserver is not up yet, *or* the app is fine and serves nothing at that path, and `x-casaos.index` is the line to change |
+| index path 5xx, root answers | says outright that the app is up and only the index is wrong — the one case where the two *can* be separated, so it does not offer a choice |
 | no SSH for the diagnosis | says so, instead of guessing |
 
 The 5xx row is there because this check used to report `[ok] reachable — HTTP
@@ -594,6 +603,13 @@ carries **two category vocabularies** — the nine the maintained stores use, an
 the 20 CasaOS names the bundled `default` store still ships, which is where a
 `Downloader` category would come from. `Media` exists in both.
 
+The validator accepts only the nine, and since 2026-08-16 the web UI's dropdown
+offers only the nine as well, preselecting `Others`. It used to carry its own
+copy of the CasaOS list: 9 of its 15 options failed zimapp's own check, `AI`,
+`Home` and `Others` could not be picked at all, and the preselected `Utilities`
+meant every conversion through the form ended with a category note about a value
+nobody had chosen. The list now comes from `/api/defaults`, so there is only one.
+
 ```bash
 python3 zimapp.py validate slskd.yml
 python3 zimapp.py install  slskd.yml --host <ip> --user <zimaos-user>
@@ -807,6 +823,91 @@ Not verified: arm64, a cloud repository (S3/B2/SFTP), `kopia mount` restores
 (needs FUSE and `SYS_ADMIN`, deliberately not granted), and scheduled snapshots
 over time.*
 
+## `mediacms.yml` — where a green curl test lied, and a named volume is not a bind
+
+MediaCMS is a video portal: six containers, Django plus Postgres, Redis and two
+Celery workers. Three things in it are worth reading even if you never install it,
+because each one is a class of mistake rather than a quirk of this app.
+
+**1. One dropped port, three symptoms — and a green `curl` login proved none of them
+absent.** The bundled nginx forwards the Host header with nginx's `host` variable,
+which carries no port. On any published port other than 80, Django then believes it
+lives at `http://<host>` while the browser is at `http://<host>:8010`, and everything
+derived from `request.get_host()` is wrong by exactly that port.
+
+*Symptom one* was a 403 on every POST. The app answered 200, all twelve static assets
+loaded, the login POST returned 302, `/admin/` went from 302 anonymous to 200 with a
+"Log out" link, and a wrong password was refused — five checks, each with a control.
+Then the first click on *Sign In* in a real browser returned **403, CSRF verification
+failed**. One header explains it:
+
+| POST to `/accounts/login` | result |
+| --- | --- |
+| no `Origin` (curl's default) | 302 |
+| `Origin: http://<host>:8010` (a browser) | **403** |
+| `Origin: http://<host>` (no port) | 302 |
+
+*Symptom two* only showed up in the browser console, after the login worked:
+`files/context_processors.py` sets the template variable `FRONTEND_HOST` from
+`request.build_absolute_uri('/')` — shadowing the *setting* of the same name — so the
+page shipped `api: 'http://<host>/api/v1'` without the port. Every XHR went to port 80,
+i.e. to ZimaOS itself, and the browser reported "blocked by CORS policy". View counts
+and watch history had stopped working silently. *Symptom three*: the canonical link,
+`og:url` and the JSON-LD block carried the same portless address.
+
+🔴 **The first fix was the symptom.** Setting `CSRF_TRUSTED_ORIGINS` made the login
+green and left the other two alive; they surfaced one at a time. The repair belongs at
+the cause — `web` rewrites that one nginx line to `http_host` before the server starts,
+which fixes all three at once. The `CSRF_TRUSTED_ORIGINS` append stays as a second line
+for HTTPS-proxy setups. The counter-test matters as much as the fix: a **foreign**
+origin must still get 403, otherwise the protection was switched off rather than
+repaired.
+
+Two lessons generalise past this app. **A test client that sends less than the real one
+tests less, and still reports green** — anything the server decides from headers a
+browser adds by itself (CSRF, CORS, `SameSite`, frame protection, bot filters) is
+invisible to a plain `curl`. And **when one cause feeds several derived values, fixing
+one derivation does not fix the others** — they come back separately, each looking like
+a new bug.
+
+**2. A named volume is pre-populated from the image; a bind mount is not.** Upstream
+puts a named volume on `/static/`, which holds 374 files and 68 MB of built frontend.
+Rewriting that to a bind under `/DATA` — the ZimaOS convention — serves an **empty**
+directory, and the portal renders as unstyled HTML while every container reports
+healthy. Measured with both controls: bind → 0 files, no mount → 374, named volume →
+374. The right answer here is no mount at all, because static files belong to the
+image. Before converting any volume, run
+`docker run --rm --entrypoint sh <image> -c 'find <path> -type f | wc -l'` — a number
+above zero means a bind mount will hide something.
+
+**3. An entrypoint that writes a secret to a file assumes a volume you may not have.**
+MediaCMS generates its Django `SECRET_KEY` into `.secret_key` inside the app
+directory, with a comment saying it is shared "via the host-mounted project volume" —
+which is upstream's developer bind mount of the repository checkout, and a ZimaOS
+package has no such thing. Without it every container writes its own key into its own
+layer and every recreate produces a new one, so each app update would silently log out
+every user. The entrypoint honours a pre-set `SECRET_KEY`, so the package sets one.
+
+**4. The default avatar is in the repository, not in the image.** `users/models.py:22`
+points every account at `userlogos/user.jpg` under `MEDIA_ROOT`, and
+`.dockerignore:52` excludes `media_files/**` from the build — so the only copy lives in
+the git checkout, reachable once more only through that repo bind mount. Result: a 404
+on every page that shows a user. The `migrations` service now draws a neutral grey
+placeholder with Pillow if, and only if, the file is missing.
+
+That makes three separate things broken by the same assumption — the `SECRET_KEY`, the
+static files and the avatar. **When an upstream compose bind-mounts the project
+directory, treat every runtime-read file that `.dockerignore` excludes as missing until
+you have found it inside the image.**
+
+Upstream's main `docker-compose.yaml` cannot be used at all here: it mounts `./` over
+`/home/mediacms.io/mediacms/`, which on a machine without a checkout replaces the
+application with an empty directory. The package is built from upstream's own
+`docker-compose/docker-compose-named-volumes.yaml` instead.
+
+🔴 **amd64 only.** Asking the registry for a manifest list returns a plain
+`manifest.v2+json` — there is no multi-arch index, so this does not run on a ZimaBoard.
+
 ## The notebook — the same warning, after the install
 
 Every installed app has a **Notebook** in its tile context menu: a Markdown note
@@ -891,6 +992,13 @@ error — a port check that silently returns "nothing taken" is worse than none.
 
 The API path is what makes the containerised zimapp useful: the image has no
 SSH client, so `ssh` degrades to a visible note and the API carries the check.
+
+In the web UI the credentials sit in **step 5, "Target system"**, next to the
+checkbox that needs them — same fields the install step uses further down. They
+used to live in step 7, which the UI only reveals after a successful Generate:
+ticking the box on a fresh page then sent two empty credentials, the check
+failed, and step 7 stayed hidden, so there was no way to supply what the error
+message was asking for (found 2026-08-16).
 
 ## The rules the validator enforces
 
@@ -1085,6 +1193,7 @@ rule has to come by there.
 | `jellyfin.yml` | finished, verified Jellyfin app — reads the same library read-only, GPU render node passed through |
 | `onlyoffice.yml` | finished, verified ONLYOFFICE Docs app — one container, the editing engine a file app points at |
 | `kopia.yml` | finished, verified Kopia app — encrypted backup of /DATA, read-only, passwords empty until you set them |
+| `mediacms.yml` | finished, verified MediaCMS app — video portal, six containers; the one where a green curl login was wrong |
 | `paperless-ngx.yml` | the compose the paperless-ngx blueprint generates, as installed |
 | `zimapp-zimaos.yml` | ready-to-install ZimaOS compose on the released image |
 | `Dockerfile`, `zimapp-src.yml` | build and deployment as a ZimaOS app |

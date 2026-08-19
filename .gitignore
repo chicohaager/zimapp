@@ -18,6 +18,15 @@
 # app has no credentials in its compose at all, and nothing in it was generated
 # for a live installation.
 !soulsync.yml
+# Same reasoning for mediacms.yml: the converter cannot produce it — it needs a
+# `command` override on two services (the nginx Host line and the avatar seed),
+# which is a hand-wired decision, not a conversion. ⚠️ Its three generated
+# secrets are placeholders that were NEVER used on a live installation: the
+# verification install on ZimaOS deliberately runs different values, measured
+# with zero overlap, so that publishing this file cannot hand anyone the
+# credentials of a running machine. Whoever installs it still has to change
+# them — every copy carries the same ones.
+!mediacms.yml
 # slskd.yml ships for the same reason and comes with the invoiceninja caveat back:
 # it DOES carry secrets — a web UI password and an API key, both generated for
 # this file and marked "change this" in its header. They are the values the

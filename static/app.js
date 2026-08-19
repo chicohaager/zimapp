@@ -13,14 +13,15 @@
 
 const $ = (id) => document.getElementById(id);
 
-const CATEGORIES = [
-  "Backup", "Cloud", "Developer", "Documents", "Entertainment", "Finance",
-  "Games", "Home Automation", "Media", "Networking", "Photography",
-  "Productivity", "Security", "Social", "Utilities",
-];
+// No CATEGORIES constant here on purpose. It used to hold the CasaOS list —
+// 9 of its 15 options failed zimapp's own validator, "AI", "Home" and "Others"
+// were missing entirely, and the preselected "Utilities" made every conversion
+// through this form produce a category note. The list now arrives with
+// /api/defaults, from core.VALID_CATEGORIES, so there is nothing left to drift.
 
 let state = { source: null, kind: null, services: [], variables: [], yaml: "",
               blueprint: null, blueprints: [],
+              categories: [], categoryDefault: "",
               fileText: null, fileName: null,
               // The exact compose text the update diff was computed for. "Apply"
               // refuses anything else — a button acting on a diff nobody saw is
@@ -202,10 +203,18 @@ function renderMeta(data) {
 
   const cat = $("m-category");
   if (!cat.options.length) {
-    CATEGORIES.forEach((c) => {
+    if (!state.categories.length) {
+      // An empty dropdown would send an empty category and look like a choice.
+      // Say it out loud instead of offering nothing.
+      const opt = document.createElement("option");
+      opt.value = ""; opt.textContent = "(category list not loaded — reload the page)";
+      opt.disabled = true; opt.selected = true;
+      cat.appendChild(opt);
+    }
+    state.categories.forEach((c) => {
       const opt = document.createElement("option");
       opt.value = c; opt.textContent = c;
-      opt.selected = c === "Utilities";
+      opt.selected = c === state.categoryDefault;
       cat.appendChild(opt);
     });
   }
@@ -379,10 +388,18 @@ async function revalidate() {
     // the tmpfs/exit-127 warning). Dropping them turned a warned result into the
     // green "satisfies every rule" banner and certified a compose that dies at the
     // next reboot. They are shown again, labelled for what they are.
-    if (state.warnings && state.warnings.length) {
+    // …but only the ones it did NOT reproduce. The metadata notes (missing
+    // x-casaos.id/version, a non-standard category) are visible in the finished
+    // YAML, so both sides report them and they were printed twice, word for
+    // word, in two blocks with different headings — leaving the reader to work
+    // out which of the two was the current one. Only what validation genuinely
+    // cannot see belongs in the second block.
+    const fresh = new Set(data.warnings || []);
+    const onlyFromConversion = (state.warnings || []).filter((w) => !fresh.has(w));
+    if (onlyFromConversion.length) {
       box.appendChild(msgList("warn",
         "From the conversion (not re-checked — validation only sees the finished YAML):",
-        state.warnings));
+        onlyFromConversion));
     }
   } catch (e) {
     box.appendChild(msg("err", e.message));
@@ -609,9 +626,16 @@ async function loadDefaults() {
     $("t-ssh").value = d.ssh_user || "";
     $("i-user").value = d.user || "";
     $("app-version").textContent = d.version || "v2";
+    // The category list comes from the server so that it cannot drift away from
+    // the validator's — see the comment on `categories` in zimapp_web.defaults().
+    state.categories = d.categories || [];
+    state.categoryDefault = d.category_default || "";
     renderBlueprints(d.blueprints || []);
   } catch (e) {
-    /* Defaults are convenience, not a blocker — the fields just stay empty. */
+    /* Host/user/blueprints are convenience — those fields just stay empty. The
+       category list is not: renderMeta() says so on screen instead of silently
+       offering nothing. */
+    console.error("/api/defaults failed:", e);
   }
 }
 

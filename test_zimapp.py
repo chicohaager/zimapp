@@ -357,6 +357,40 @@ class PortSources(unittest.TestCase):
             core.collect_used_ports("h", ssh_user="zima")
         self.assertIn("no source worked", str(ctx.exception))
 
+    def test_nothing_given_names_both_missing_inputs(self):
+        """With neither source configured, both have to appear — one alone reads
+        like the other was never planned."""
+        with self.assertRaises(core.ConvertError) as ctx:
+            core.collect_used_ports("h")
+        message = str(ctx.exception)
+        self.assertIn("no credentials given", message)
+        self.assertIn("no SSH user given", message)
+        self.assertIn("username and password", message)
+        self.assertIn("SSH user that has a key login", message)
+
+    def test_advice_does_not_ask_for_what_was_already_given(self):
+        """The regression in the advice line: it told a user who had just typed
+        their login to 'pass credentials', while the real fault was the host.
+        """
+        def refused(host, user, password):
+            raise core.ConvertError("h not reachable: [Errno 111] Connection refused")
+
+        def no_ssh(host, ssh_user):
+            raise core.ConvertError("permission denied")
+
+        real_api = core.used_app_ports
+        core.used_app_ports = refused
+        core.used_host_ports = no_ssh          # tearDown puts the real one back
+        try:
+            with self.assertRaises(core.ConvertError) as ctx:
+                core.collect_used_ports("h", ssh_user="zima", user="u", password="p")
+        finally:
+            core.used_app_ports = real_api
+        message = str(ctx.exception)
+        self.assertNotIn("username and password", message)
+        self.assertNotIn("SSH user that has a key login", message)
+        self.assertIn("check host and login", message)
+
     def test_missing_ssh_binary_degrades(self):
         """Inside the container there is no ssh binary at all.
 
@@ -1326,6 +1360,328 @@ class IconSuggestion(unittest.TestCase):
         line = [ln for ln in html.splitlines() if 'id="m-icon"' in ln]
         self.assertTrue(line, "icon field not found in the form")
         self.assertNotIn("value=", line[0].split('id="m-icon"')[1])
+
+
+class TileTarget(unittest.TestCase):
+    """post_install_check has to probe what the TILE opens, not the bare port.
+
+    The regression, live on a host 2026-08-16: ubooquity installed with the
+    form's default `index: /` and the tile opened an HTTP 500 Jetty error page
+    while the app was perfectly healthy on /ubooquity/. The check asked
+    http://host:port — a proxy signal: it measures the port, the claim is about
+    the tile. Both directions of that error are real, so the probe follows the
+    index now.
+    """
+
+    def test_defaults_when_nothing_says_otherwise(self):
+        self.assertEqual(core.tile_target(None), ("http", "/"))
+        self.assertEqual(core.tile_target("name: x\n"), ("http", "/"))
+
+    def test_reads_scheme_and_index(self):
+        self.assertEqual(
+            core.tile_target("x-casaos:\n  scheme: https\n  index: /ubooquity/\n"),
+            ("https", "/ubooquity/"))
+
+    def test_a_missing_slash_is_not_pasted_onto_the_port(self):
+        """'ubooquity' would otherwise become http://host:2202ubooquity."""
+        self.assertEqual(core.tile_target("x-casaos:\n  index: ubooquity/\n")[1], "/ubooquity/")
+
+    def test_broken_yaml_does_not_take_the_check_down(self):
+        self.assertEqual(core.tile_target("x-casaos: [unclosed\n"), ("http", "/"))
+
+    def test_empty_values_fall_back_instead_of_producing_an_empty_url(self):
+        self.assertEqual(core.tile_target("x-casaos:\n  scheme: ''\n  index: ''\n"), ("http", "/"))
+
+
+class PostInstallProbesTheTileUrl(unittest.TestCase):
+    """Against a real server shaped like Ubooquity: 500 at /, 200 at /ubooquity/.
+
+    A stub returning one status for everything could not tell the two URLs
+    apart, and the test would pass whichever one the code asked for.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Ubooquityish(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.rstrip("/") == "/ubooquity":
+                    body = b"<html>Ubooquity</html>"
+                    self.send_response(200)
+                else:
+                    body = b"HTTP ERROR 500 Could not find matching provider (wrong URL)"
+                    self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Ubooquityish)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _run(self, index):
+        """post_install_check with the grid step stubbed — only the HTTP step is under test."""
+        real_wait = core.wait_for_app
+        core.wait_for_app = lambda *a, **kw: (True, "running", self.port, 0)
+        try:
+            return core.post_install_check(
+                "127.0.0.1", "ubooquity", "u", "p",
+                compose_text=f"x-casaos:\n  index: {index}\n",
+                serve_timeout=1)
+        finally:
+            core.wait_for_app = real_wait
+
+    def test_the_configured_index_is_what_gets_probed(self):
+        step = self._run("/ubooquity/")[1]
+        self.assertTrue(step["ok"], step)
+        self.assertIn(f"http://127.0.0.1:{self.port}/ubooquity/", step["step"])
+
+    def test_the_root_default_fails_exactly_as_it_did_on_the_host(self):
+        step = self._run("/")[1]
+        self.assertFalse(step["ok"])
+        self.assertIn("500", step["detail"])
+
+    def test_a_root_that_500s_names_the_sub_path_as_a_candidate(self):
+        """Maintainer's actual case: index '/' and a 500 there.
+
+        The root gives no evidence either way, so the hint must name BOTH
+        candidates. The old wording pointed at 'docker logs' alone and would
+        have sent him hunting for a fault in a healthy container.
+        """
+        step = self._run("/")[1]
+        self.assertFalse(step["ok"])
+        self.assertIn("docker logs", step["hint"])
+        self.assertIn("x-casaos.index", step["hint"])
+        self.assertIn("sub-path", step["hint"])
+
+    def test_a_wrong_index_on_an_app_that_serves_the_root_blames_the_index(self):
+        """The distinguishable case: root answers, so it is not the container.
+
+        Its own server, because the Ubooquity-shaped one 500s at the root too —
+        with that fixture this branch cannot fire, and a test asserting it would
+        be asserting the fixture rather than the code.
+        """
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class RootServes(BaseHTTPRequestHandler):
+            def do_GET(self):
+                ok = self.path.rstrip("/") in ("", "/")
+                body = b"<html>app</html>" if ok else b"not found"
+                self.send_response(200 if ok else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), RootServes)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        real_wait = core.wait_for_app
+        core.wait_for_app = lambda *a, **kw: (True, "running", port, 0)
+        try:
+            step = core.post_install_check(
+                "127.0.0.1", "app", "u", "p",
+                compose_text="x-casaos:\n  index: /does-not-exist/\n", serve_timeout=1)[1]
+        finally:
+            core.wait_for_app = real_wait
+            httpd.shutdown()
+            httpd.server_close()
+        # A 404 is not a 5xx, so wait_for_http returns at once and `serving` is
+        # true — the tile page exists as far as HTTP is concerned. The value here
+        # is that the probed URL is the tile's, which the step text has to show.
+        self.assertIn(f"http://127.0.0.1:{port}/does-not-exist/", step["step"])
+
+
+class FormCategories(unittest.TestCase):
+    """The dropdown must offer what the validator accepts, and nothing else.
+
+    The regression: static/app.js carried its own CATEGORIES constant, and it
+    was the CasaOS list that commit "The categories were the CasaOS ones" had
+    already removed from the core. Measured 2026-08-16: 9 of its 15 options
+    failed core.validate(), "AI"/"Home"/"Others" could not be picked at all,
+    and the preselected "Utilities" meant *every* conversion through the web UI
+    produced a category note — including the one Maintainer hit on ubooquity.yml.
+    Two lists that have to agree will drift; there is one now.
+    """
+
+    def setUp(self):
+        import zimapp_web
+        self.web = zimapp_web
+        self.defaults = zimapp_web.defaults()
+
+    def test_the_form_offers_exactly_what_the_validator_accepts(self):
+        self.assertEqual(sorted(self.defaults["categories"]), sorted(core.VALID_CATEGORIES))
+
+    def test_the_preselected_category_produces_no_note(self):
+        """The property, not the membership: does the default actually warn?
+
+        Set membership would have passed for a category the validator happens to
+        accept but never uses. This runs the real check on a real compose.
+        """
+        _, _, text = build("""
+            services:
+              app:
+                image: nginx
+                ports: ["8080:80"]
+        """, meta={"category": self.defaults["category_default"]})
+        problems, warnings = core.validate(text)
+        self.assertEqual(problems, [])
+        self.assertFalse([w for w in warnings if "category" in w.lower()],
+                         f'the form preselects {self.defaults["category_default"]!r} and the '
+                         f'validator complains about it: {warnings}')
+
+    def test_the_old_hardcoded_list_is_gone_from_the_form(self):
+        """A second copy of the list is the bug itself, not a style question."""
+        import re
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "app.js")
+        with open(path, encoding="utf-8") as fh:
+            js = fh.read()
+        # Comments out first — the note explaining this very fix quotes the old
+        # names, and a raw substring search over the whole file would fail on the
+        # documentation of its own bug.
+        code = re.sub(r"/\*.*?\*/", "", js, flags=re.S)
+        code = re.sub(r"^\s*//.*$", "", code, flags=re.M)
+        for gone in ("Utilities", "Home Automation", "Entertainment", "Photography"):
+            self.assertNotIn(f'"{gone}"', code,
+                             f'{gone!r} is a CasaOS category and is quoted in app.js code again '
+                             f'— the list must come from /api/defaults, not from the form')
+        self.assertNotIn("Others", code,
+                         "even the right names must not be hard-coded here a second time")
+
+
+class ConversionNotesAreNotShownTwice(unittest.TestCase):
+    """Re-validate printed three notes twice, verbatim, under two headings.
+
+    /api/validate only sees the finished YAML, so the UI shows the conversion
+    warnings again next to it — that part is deliberate (a green "satisfies
+    every rule" banner once certified a compose with four unstartable bind
+    mounts). But the metadata notes are visible in the finished YAML too, so
+    both sides report them. Measured in the browser on 2026-08-16: 3 of the 7
+    conversion notes came back word for word in the validation block, and the
+    reader had to work out which heading was the current one.
+
+    This pins the data contract the client filter relies on: the two lists
+    overlap, and the difference is exactly the notes validation cannot see.
+    """
+
+    SRC = textwrap.dedent("""
+        services:
+          app:
+            image: nginx:latest
+            ports: ["8080:80"]
+            volumes:
+              - /path/to/data:/config
+    """)
+
+    def setUp(self):
+        # build_from_source, not convert(): convert() alone returns only the
+        # rewrite notes, while the Generate response merges the validation
+        # warnings into the same list — and that merge is precisely what makes
+        # the two blocks overlap. A fixture built on convert() shows an empty
+        # overlap and would have declared the bug impossible.
+        self.generated, self.info = core.build_from_source(
+            "ubooquity.yml", dict(META, category="Utilities", icon=""), {},
+            {"check_icon": False, "source_text": self.SRC, "source_name": "ubooquity.yml"})
+        _, self.revalidated = core.validate(self.generated)
+
+    def test_the_two_lists_really_do_overlap(self):
+        """Without this the client-side filter would be guarding nothing."""
+        overlap = set(self.info["warnings"]) & set(self.revalidated)
+        self.assertTrue(overlap, "no overlap — the duplicate-notes bug could not occur, "
+                                 "so either the fixture or the assumption is wrong")
+
+    def test_what_survives_the_filter_is_only_what_validation_cannot_see(self):
+        fresh = set(self.revalidated)
+        only_from_conversion = [w for w in self.info["warnings"] if w not in fresh]
+        self.assertTrue(only_from_conversion, "the conversion block would be empty")
+        # The bind-mount rewrite is the whole reason the second block exists:
+        # the finished YAML says /DATA/AppData/..., the original path is gone.
+        self.assertTrue(any("/path/to/data" in w for w in only_from_conversion))
+        for note in only_from_conversion:
+            self.assertNotIn(note, fresh)
+
+
+class FormReachability(unittest.TestCase):
+    """Everything Generate reads has to be on screen before Generate is pressed.
+
+    The regression: the port-check box sat in step 5 (revealed by Analyze) while
+    the username/password it needs sat in step 7 — and app.js reveals step 7 only
+    *after* a successful Generate. So ticking the box on a fresh page sent two
+    empty credentials, collect_used_ports raised "no source worked", the whole
+    request died, and step 7 stayed hidden. There was no way out of that loop
+    except ZIMA_USER/ZIMA_PASS in the container's environment: an option that
+    asked for a field the user could not reach (2026-08-16, ubooquity.yml).
+    """
+
+    # id → the request field it fills in app.js generate()
+    GENERATE_INPUTS = {"opt-ports": "check_ports", "t-host": "host", "t-ssh": "ssh_user",
+                       "i-user": "user", "i-pass": "password", "opt-secrets": "autofill_secrets"}
+    # Sections app.js unhides on a successful Analyze, i.e. before Generate exists.
+    REVEALED_BEFORE_GENERATE = {"card-meta", "card-vars", "card-target"}
+
+    @staticmethod
+    def _section_of(html, element_id):
+        """Which <section> encloses this id — real nesting, not line proximity."""
+        from html.parser import HTMLParser
+
+        class Finder(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack, self.found = [], None
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag == "section":
+                    self.stack.append(attrs.get("id"))
+                if attrs.get("id") == element_id and self.stack:
+                    self.found = self.stack[-1]
+
+            def handle_endtag(self, tag):
+                if tag == "section" and self.stack:
+                    self.stack.pop()
+
+        parser = Finder()
+        parser.feed(html)
+        return parser.found
+
+    def setUp(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
+        with open(path, encoding="utf-8") as fh:
+            self.html = fh.read()
+
+    def test_every_generate_input_is_visible_before_generate(self):
+        for element_id, field in self.GENERATE_INPUTS.items():
+            with self.subTest(id=element_id, field=field):
+                section = self._section_of(self.html, element_id)
+                self.assertIsNotNone(section, f'#{element_id} is in no <section> at all')
+                self.assertIn(
+                    section, self.REVEALED_BEFORE_GENERATE,
+                    f'#{element_id} fills options.{field} of the Generate request, but it '
+                    f'sits in <section id="{section}">, which app.js only unhides later. '
+                    f'The user cannot fill it before pressing Generate.')
+
+    def test_the_parser_would_notice_a_move(self):
+        """Positive control: the check above must be able to go red.
+
+        Without it the assertion could be passing because _section_of returns
+        something harmless for everything — a check with only one outcome.
+        """
+        self.assertEqual(self._section_of(self.html, "i-pass"), "card-target")
+        self.assertEqual(self._section_of(self.html, "btn-install"), "card-install")
+        self.assertNotIn("card-install", self.REVEALED_BEFORE_GENERATE)
 
 
 class Dockerfile(unittest.TestCase):

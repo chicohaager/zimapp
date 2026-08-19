@@ -31,6 +31,11 @@ VERSION = "v2.1-dev"
 # above the file ceiling the UI advertises (MAX_OPEN_FILE in app.js).
 MAX_BODY = 8 * 1024 * 1024
 
+# What the form preselects. "Others" is the honest choice for a conversion that
+# knows nothing about the app: it is a real ZimaOS category, so it does not
+# produce a note, and it does not claim a classification nobody made.
+DEFAULT_CATEGORY = "Others"
+
 CONTENT_TYPES = {".html": "text/html; charset=utf-8",
                  ".css": "text/css; charset=utf-8",
                  ".js": "application/javascript; charset=utf-8",
@@ -44,6 +49,14 @@ def defaults():
         "user": os.environ.get("ZIMA_USER", ""),
         "version": VERSION,
         "blueprints": core.list_blueprints(),
+        # The form used to carry its own hard-coded list, and it was the CasaOS
+        # one: 9 of its 15 options failed the validator, three real ZimaOS
+        # categories were not offered at all, and the preselected "Utilities"
+        # meant every conversion through the UI produced a category note. Two
+        # lists that must agree will drift; there is only one now, and it is
+        # core.VALID_CATEGORIES.
+        "categories": sorted(core.VALID_CATEGORIES),
+        "category_default": DEFAULT_CATEGORY,
     }
 
 

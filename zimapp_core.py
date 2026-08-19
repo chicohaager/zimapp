@@ -622,11 +622,29 @@ def collect_used_ports(host, ssh_user=None, user=None, password=None, sources=("
             notes.append(f"docker via SSH: {len(found)} published port(s) — complete host view.")
         except ConvertError as e:
             notes.append(f"docker via SSH unusable: {e}")
+    elif "ssh" in sources:
+        # Symmetric to the API branch above. Without this note a check with
+        # neither credentials nor an SSH user reports on one source only, and
+        # the other one looks as if it had never been part of the plan.
+        notes.append("docker via SSH skipped: no SSH user given.")
 
     if not worked:
+        # The closing advice has to name what was actually missing. "Pass
+        # credentials" is wrong guidance for someone who just did and whose host
+        # refused the connection — it sends them to fix the one thing that was
+        # not broken.
+        advice = []
+        if "api" in sources and not (user and password):
+            advice.append("give a ZimaOS username and password (app grid API)")
+        if "ssh" in sources and not ssh_user:
+            advice.append("give an SSH user that has a key login")
+        if not advice:
+            advice.append("check host and login — every source was asked and answered with "
+                          "the error above")
         raise ConvertError(
             "Port check requested, but no source worked:\n- " + "\n- ".join(notes) +
-            "\nEither pass credentials (app grid API) or set up an SSH key login."
+            "\nEither " + ", or ".join(advice) + " — or switch the port check off; the "
+            "compose is then built without knowing which host ports are taken."
         )
     return ports, notes
 
@@ -2788,6 +2806,27 @@ def missing_images(host, ssh_user, compose_text):
     return sorted(i for i in wanted if i not in present and f"{i}:latest" not in present)
 
 
+def tile_target(compose_text):
+    """(scheme, index) — the URL suffix the ZimaOS tile actually opens.
+
+    Returns ("http", "/") when nothing says otherwise, which is what ZimaOS
+    itself falls back to. The index is normalised to start with a slash: a bare
+    'ubooquity' in the field would otherwise be pasted straight onto the port.
+    """
+    scheme, index = "http", "/"
+    if compose_text:
+        try:
+            doc = yaml.safe_load(compose_text)
+        except yaml.YAMLError:
+            doc = None
+        casaos = ((doc or {}).get("x-casaos") or {}) if isinstance(doc, dict) else {}
+        scheme = str(casaos.get("scheme") or "http").strip() or "http"
+        index = str(casaos.get("index") or "/").strip() or "/"
+    if not index.startswith("/"):
+        index = "/" + index
+    return scheme, index
+
+
 def post_install_check(host, name, user, password, ssh_user=None, compose_text=None,
                        expectations=None, timeout=300, serve_timeout=180, on_progress=None):
     """Everything between "accepted" and "actually usable", as structured steps.
@@ -2819,16 +2858,45 @@ def post_install_check(host, name, user, password, ssh_user=None, compose_text=N
             steps[-1]["hint"] = "no SSH available for a deeper diagnosis; check the host directly."
         return steps
 
-    url = f"http://{host}:{port}"
+    # The URL the TILE opens, not the bare port. Probing the root and calling it
+    # "the app works" is a proxy signal: it measures the port while the claim is
+    # about the tile. Ubooquity answers 500 at "/" and 200 at "/ubooquity/", so
+    # both directions of the error are real — a healthy app reported as broken,
+    # and a tile pointing into nothing reported as fine (2026-08-16, workstation).
+    scheme, index = tile_target(compose_text)
+    base = f"{scheme}://{host}:{port}"
+    url = base + index
     reachable, detail, status = wait_for_http(url, timeout=serve_timeout)
     serving = reachable and (status or 0) < 500
-    step = {"step": f"answers at {url}", "ok": serving, "detail": detail, "hint": ""}
+    step = {"step": f"the tile opens {url}", "ok": serving, "detail": detail, "hint": ""}
     if reachable and not serving:
-        step["hint"] = (
-            f"the port is open, so this is neither the firewall nor a missing container: the "
-            f"webserver answers, the application behind it does not (still {detail} after "
-            f"{serve_timeout}s). 'docker logs' on the app's own service says why."
-        )
+        # Which half is broken? Where the tile path differs from the root, asking
+        # the root settles it: if that answers, the app is healthy and only
+        # x-casaos.index is wrong — "change one line" instead of "read the logs".
+        if url != base:
+            root_ok, root_detail, root_status = http_probe(base)
+            if root_ok and (root_status or 0) < 500:
+                step["hint"] = (
+                    f"the app itself is up — {base} answers {root_detail} — but the path from "
+                    f"x-casaos.index ({index}) does not. The tile opens a broken page while the "
+                    f"app is fine. Fix the index, not the container."
+                )
+        if not step["hint"]:
+            # Two candidates, and from here they cannot be told apart — so both
+            # get named instead of the likelier one being presented as the
+            # diagnosis. Ubooquity is why: it answers 500 at "/" for as long as
+            # it runs and is not broken at all, it just lives under /ubooquity/,
+            # and a hint pointing at 'docker logs' sends you looking for a fault
+            # in a healthy container (measured 2026-08-16 on a real install).
+            step["hint"] = (
+                f"the port is open, so this is neither the firewall nor a missing container. "
+                f"Two things look like this and this check cannot separate them: (1) the "
+                f"webserver answers but the application behind it does not — still {detail} "
+                f"after {serve_timeout}s, and 'docker logs' on the app's own service says why; "
+                f"(2) the app is fine and simply serves nothing at {index} — plenty of apps "
+                f"live under a sub-path, and then x-casaos.index is the line to change, not "
+                f"the container. The app's own documentation names its path."
+            )
     if not reachable:
         active = zfw_active(host, ssh_user)
         if active is True:
