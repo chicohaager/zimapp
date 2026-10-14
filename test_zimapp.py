@@ -176,7 +176,12 @@ class ComposeConversion(unittest.TestCase):
               db: {image: postgres:16}
         """)
         self.assertIn("TZ=UTC", result["services"]["app"]["environment"])
-        self.assertIn("TZ=Europe/Berlin", result["services"]["db"]["environment"])
+        # ZimaOS fills $TZ with the box's own zone — a fixed one would be wrong
+        # for every install outside it (measured 2026-10-12).
+        self.assertIn("TZ=$TZ", result["services"]["db"]["environment"])
+        self.assertFalse(any("Europe/Berlin" in str(e)
+                             for s in result["services"].values()
+                             for e in s.get("environment") or []))
 
 
 class Variables(unittest.TestCase):
@@ -249,6 +254,42 @@ class Validator(unittest.TestCase):
         problems, _ = core.validate(self._minimal().replace("nginx", "nginx:${TAG}"))
         self.assertTrue(any("Unresolved variables" in p for p in problems))
 
+    def test_a_variable_in_a_COMMENT_is_not_a_blocker(self):
+        """Measured 2026-08-24: a ${...} in a comment was reported as a blocker.
+
+        Comments never reach the compose parser — they cannot start the stack
+        faulty. The docstring of validate() says "works structurally on the
+        parsed YAML", but the variable check ran as a regex over the raw text.
+        A check that complains during normal work gets clicked away — and after
+        that it no longer protects where it would be right.
+        """
+        text = "# Note: do NOT use ${PLACEHOLDERS}, ZimaOS ships no variable file\n" \
+               + self._minimal()
+        problems, _ = core.validate(text)
+        self.assertFalse(any("Unresolved variables" in p for p in problems), problems)
+
+    def test_a_variable_in_a_VALUE_is_still_a_blocker(self):
+        """Counter-check to the test above.
+
+        Without this half, a check that no longer reports anything at all would
+        pass without complaint.
+        """
+        text = "# harmless comment without variables\n" \
+               + self._minimal().replace("nginx", "nginx:${TAG}")
+        problems, _ = core.validate(text)
+        self.assertTrue(any("Unresolved variables" in p for p in problems), problems)
+
+    def test_a_hash_inside_a_quoted_string_is_not_a_comment(self):
+        """A '#' inside quotes is text, not a comment.
+
+        Cutting comments off line by line mangles exactly such values and
+        misses the variable behind it.
+        """
+        doc = yaml.safe_load(self._minimal())
+        doc["services"]["app"]["environment"] = ["MOTTO=hash # no ${VARIABLE} here"]
+        problems, _ = core.validate(core.dump(doc))
+        self.assertTrue(any("Unresolved variables" in p for p in problems), problems)
+
     def test_literal_dollar_in_a_value_is_a_blocker(self):
         """Measured: ZimaOS stores '$$' as '$', then compose eats it.
 
@@ -266,6 +307,15 @@ class Validator(unittest.TestCase):
         """Same trap, undramatic disguise: a generated secret containing '$'."""
         doc = yaml.safe_load(self._minimal())
         doc["services"]["app"]["environment"] = ["ADMIN_PASSWORD=abc$def"]
+        problems, _ = core.validate(core.dump(doc))
+        # '$def' is a reference compose substitutes — ZimaOS turns it into
+        # 'abc'. It must block, and say where, or nobody finds the password.
+        self.assertTrue(any("${def} (services.app.environment[0])" in p for p in problems),
+                        problems)
+
+    def test_a_dollar_that_starts_no_reference_is_a_literal(self):
+        doc = yaml.safe_load(self._minimal())
+        doc["services"]["app"]["environment"] = ["ADMIN_PASSWORD=abc$1x"]
         problems, _ = core.validate(core.dump(doc))
         self.assertTrue(any("literal '$'" in p for p in problems), problems)
 
@@ -295,6 +345,160 @@ class Validator(unittest.TestCase):
         problems, _ = core.validate("name: [unclosed\n")
         self.assertEqual(len(problems), 1)
         self.assertIn("not parsable", problems[0])
+
+
+class ZimaosVariables(unittest.TestCase):
+    """What the install API substitutes, measured 2026-10-12 on nas-test (v1.8.0-beta2).
+
+    A throwaway app carried every form below; `docker inspect` showed TZ, PUID,
+    PGID and AppID filled in, everything else empty — ${FOO:-bar} included.
+    """
+
+    def _with_env(self, env, volumes=None):
+        doc = yaml.safe_load(Validator._minimal(Validator()))
+        doc["services"]["app"]["environment"] = env
+        if volumes:
+            doc["services"]["app"]["volumes"] = volumes
+        return core.validate(core.dump(doc))[0]
+
+    def test_zimaos_variables_pass_bare_and_braced(self):
+        problems = self._with_env(
+            ["TZ=$TZ", "B=${TZ}", "PUID=$PUID", "PGID=${PGID}", "ID=$AppID"],
+            [{"type": "bind", "source": "/DATA/AppData/$AppID", "target": "/data"}])
+        self.assertEqual(problems, [])
+
+    def test_the_names_are_case_sensitive(self):
+        """$appid arrived empty — only $AppID is filled in."""
+        problems = self._with_env(["ID=$appid"])
+        self.assertTrue(any("${appid}" in p for p in problems), problems)
+
+    def test_listed_but_empty_variables_are_named(self):
+        for name in ("PORT", "DATA_DIR", "APP_DATA_DIR"):
+            with self.subTest(name=name):
+                problems = self._with_env([f"X=${name}"])
+                self.assertTrue(any("Unresolved variables" in p and "measured empty" in p
+                                    for p in problems), problems)
+
+    def test_a_default_does_not_rescue_a_variable(self):
+        """${FOO:-bar} arrived as '' — the default is dropped, not used."""
+        problems = self._with_env(["X=${FOO:-bar}"])
+        self.assertTrue(any("${FOO}" in p for p in problems), problems)
+
+    def test_a_bare_unknown_variable_blocks(self):
+        problems = self._with_env(["X=$FOO"])
+        self.assertTrue(any("${FOO}" in p for p in problems), problems)
+
+    def test_double_dollar_is_still_a_literal(self):
+        """'a$$b' arrived as 'a'."""
+        problems = self._with_env(["X=a$$b"])
+        self.assertTrue(any("literal '$'" in p for p in problems), problems)
+
+    def test_resolve_keeps_zimaos_variables_for_zimaos(self):
+        text, _ = core.resolve_variables("a: ${TZ:-Etc/UTC}\nb: ${PUID}\n", {})
+        self.assertEqual(text, "a: ${TZ}\nb: ${PUID}\n")
+
+    def test_a_user_value_still_wins_over_zimaos(self):
+        text, _ = core.resolve_variables("a: ${TZ:-Etc/UTC}", {"TZ": "Asia/Tokyo"})
+        self.assertEqual(text, "a: Asia/Tokyo")
+
+    def test_zimaos_variables_are_not_asked_for(self):
+        names = [v["name"] for v in core.find_variables("a: ${TZ}\nb: ${DB_PASS}\n")]
+        self.assertEqual(names, ["DB_PASS"])
+
+    # The stored compose as the API returned it for the probe (values only).
+    STORED = {"name": "dollarprobe", "services": {"dollarprobe": {
+        "image": "alpine:3.20",
+        "environment": {"P_TZ": "Europe/Berlin", "P_PUID": "1000", "P_APPID": "dollarprobe"},
+        "volumes": [{"type": "bind", "source": "/DATA/AppData/dollarprobe", "target": "/data",
+                     "bind": {"create_host_path": True}}]}},
+        "x-casaos": {"main": "dollarprobe"}}
+    SENT = {"name": "dollarprobe", "services": {"dollarprobe": {
+        "image": "alpine:3.20",
+        "environment": ["P_TZ=$TZ", "P_PUID=${PUID}", "P_APPID=$AppID"],
+        "volumes": [{"type": "bind", "source": "/DATA/AppData/$AppID", "target": "/data",
+                     "bind": {"create_host_path": True}}]}},
+        "x-casaos": {"main": "dollarprobe"}}
+
+    def test_a_substituted_value_is_not_a_change(self):
+        """Without this, wait_for_update would never see a $TZ compose applied."""
+        self.assertEqual(core.compose_diff(self.STORED, self.SENT), [])
+
+    def test_a_real_change_next_to_a_variable_still_shows(self):
+        sent = json.loads(json.dumps(self.SENT))
+        sent["services"]["dollarprobe"]["image"] = "alpine:3.21"
+        paths = [c["path"] for c in core.compose_diff(self.STORED, sent)]
+        self.assertEqual(paths, ["services.dollarprobe.image"])
+
+    def test_an_update_gets_the_installed_values_written_in(self):
+        """A PUT does not substitute: the container got the literal 'TZ=$TZ'."""
+        text = core.text_for_update(core.dump(self.SENT), self.STORED)
+        env = yaml.safe_load(text)["services"]["dollarprobe"]["environment"]
+        self.assertEqual(env, ["P_TZ=Europe/Berlin", "P_PUID=1000", "P_APPID=dollarprobe"])
+        self.assertNotIn("$", text)
+
+    def test_a_text_without_zimaos_variables_is_sent_as_is(self):
+        text = "name: x\nservices:\n  a:\n    image: nginx  # kept\n"
+        self.assertEqual(core.text_for_update(text, self.STORED), text)
+
+    def test_a_leftover_literal_is_not_learned(self):
+        """An earlier unsubstituted update left 'TZ: $TZ' stored — that is no value."""
+        stored = json.loads(json.dumps(self.STORED))
+        stored["services"]["dollarprobe"]["environment"]["P_TZ"] = "$TZ"
+        with self.assertRaises(core.ConvertError) as ctx:
+            core.text_for_update(core.dump(self.SENT), stored)
+        self.assertIn("$TZ", str(ctx.exception))
+
+    def test_a_value_nobody_can_name_is_refused(self):
+        sent = json.loads(json.dumps(self.SENT))
+        sent["services"]["dollarprobe"]["environment"].append("NEW_TZ=$PGID")
+        with self.assertRaises(core.ConvertError):
+            core.text_for_update(core.dump(sent), self.STORED)
+
+    def test_an_unchanged_container_id_is_not_applied(self):
+        """Measured: stored compose said MARK=v3, image matched, container ran v2."""
+        before = {"dollarprobe": "aaa111"}
+        same = {"dollarprobe": {"id": "aaa111"}}
+        fresh = {"dollarprobe": {"id": "bbb222"}}
+        self.assertEqual(len(core.not_recreated(before, same, ["dollarprobe"])), 1)
+        self.assertEqual(core.not_recreated(before, fresh, ["dollarprobe"]), [])
+        self.assertEqual(core.not_recreated(before, same, []), [])
+
+    def test_only_touched_services_must_be_recreated(self):
+        changes = [{"path": "services.app.environment.MARK"}, {"path": "x-casaos.title"}]
+        self.assertEqual(core.changed_services(changes), ["app"])
+
+    def test_the_caller_document_is_not_touched(self):
+        sent = json.loads(json.dumps(self.SENT))
+        core.compose_diff(self.STORED, sent)
+        self.assertEqual(sent, self.SENT)
+
+
+class SingleFileMounts(unittest.TestCase):
+    """Measured 2026-10-12 on nas-test: './nginx.conf:/etc/nginx/nginx.conf' became the
+    directory /DATA/AppData/filemount/nginx-conf, and the container stayed
+    'created' with "Are you trying to mount a directory onto a file"."""
+
+    def _warnings(self, volumes):
+        doc = yaml.safe_load(Validator._minimal(Validator()))
+        doc["services"]["app"]["volumes"] = volumes
+        return core.validate(core.dump(doc))[1]
+
+    def test_the_measured_case_warns(self):
+        w = self._warnings([{"type": "bind", "source": "/DATA/AppData/demo/nginx-conf",
+                             "target": "/etc/nginx/nginx.conf", "read_only": True}])
+        self.assertTrue(any("single FILE" in x for x in w), w)
+
+    def test_a_directory_does_not_warn(self):
+        for target in ("/usr/share/nginx/html", "/etc/nginx/conf.d", "/data", "/srv/.config"):
+            with self.subTest(target=target):
+                w = self._warnings([{"type": "bind", "source": "/DATA/AppData/demo/x",
+                                     "target": target}])
+                self.assertFalse(any("single FILE" in x for x in w), w)
+
+    def test_a_host_passthrough_file_does_not_warn(self):
+        """The docker socket exists on the host — nothing gets created."""
+        w = self._warnings(["/var/run/docker.sock:/var/run/docker.sock"])
+        self.assertFalse(any("single FILE" in x for x in w), w)
 
 
 class PortSources(unittest.TestCase):
@@ -2254,20 +2458,30 @@ class UpdateFromTheWebUI(unittest.TestCase):
     def setUp(self):
         import zimapp_web
         self.web = zimapp_web
-        self._installed, self._apply, self._wait = (
-            core.installed_compose, core.apply_update, core.wait_for_update)
+        self._installed, self._apply, self._wait, self._running = (
+            core.installed_compose, core.apply_update, core.wait_for_update,
+            core.running_containers)
         self.sent = []
+        self.waited_with = {}
+        core.running_containers = lambda host, name, **kw: (
+            {"app": {"image": "x:1", "state": "running", "id": "old-id"}}, "token")
         core.installed_compose = lambda host, name, *a, **kw: (
             {"name": name, "services": {"app": {"image": "x:1"}}}, "running(1)", "token")
         core.apply_update = lambda host, name, text, **kw: (
             self.sent.append((name, text)) or (200, "accepted", "token"))
-        core.wait_for_update = lambda *a, **kw: {
+        core.wait_for_update = lambda *a, **kw: self.waited_with.update(kw) or {
             "applied": True, "remaining": [], "running_problems": [], "status": "running(1)",
             "waited": 9}
 
     def tearDown(self):
-        core.installed_compose, core.apply_update, core.wait_for_update = (
-            self._installed, self._apply, self._wait)
+        core.installed_compose, core.apply_update, core.wait_for_update, \
+            core.running_containers = (self._installed, self._apply, self._wait, self._running)
+
+    def test_apply_hands_over_the_containers_from_before_the_put(self):
+        """Without them an environment-only change counts as applied too early."""
+        self.web.api_update_apply(self._payload())
+        self.assertEqual(self.waited_with.get("previous_ids"), {"app": "old-id"})
+        self.assertEqual(self.waited_with.get("recreate"), ["app"])
 
     def _payload(self, **extra):
         return dict({"yaml": self.VALID, "host": "h", "user": "u", "password": "p"}, **extra)

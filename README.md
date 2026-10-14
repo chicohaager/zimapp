@@ -180,8 +180,10 @@ python3 zimapp.py convert \
 #  looks an icon up automatically; on the CLI, check the URL before using it.)
 
 # set values for ${VARIABLES} from the source (otherwise: default, otherwise a
-# random value for passwords, otherwise an error)
-python3 zimapp.py convert <url> --var DB_USERNAME=immich --var TZ=Europe/Berlin
+# random value for passwords, otherwise an error). ${TZ}, ${PUID}, ${PGID} and
+# ${AppID} are left for ZimaOS, which fills in the box's own values on install
+# — pass --var TZ=… only to override that.
+python3 zimapp.py convert <url> --var DB_USERNAME=immich
 
 # Dockerfile URL — needs a prebuilt image, ZimaOS does not build
 python3 zimapp.py convert <dockerfile-url> --image ghcr.io/dir/app:1.2 --port 8080
@@ -252,6 +254,20 @@ ERROR: The app does not run the new definition. Nothing was destroyed — the ol
 container is still up, which is exactly why neither the app status nor the
 stored compose shows a problem.
 ```
+
+🔴 **An image check alone misses a change that keeps the image** (measured
+2026-10-12, v1.8.0-beta2): after a `PUT` that only changed an environment value,
+the stored compose already said `MARK=v3` and the image matched — while the
+container still ran `MARK=v2`; the new one started seconds later. `update`
+therefore notes the container IDs before the `PUT` and counts a changed service
+as applied only once it runs in a **new** container.
+
+🔴 **An update does not fill in ZimaOS's variables — only an install does**
+(same measurement). After a `PUT` with `TZ=$TZ` the container ran with the
+literal `TZ=$TZ`. `update` writes the values the installed app already has into
+the text before sending it (`$AppID` is the app name, `$TZ`/`$PUID`/`$PGID` are
+read off the installed environment) and refuses when one cannot be learned that
+way, rather than sending a `$` that breaks the app.
 
 Not compared, because the API does not return it: the per-service `x-casaos`
 block (port and volume descriptions) and `x-casaos.store_app_id`. The command
@@ -908,6 +924,136 @@ application with an empty directory. The package is built from upstream's own
 🔴 **amd64 only.** Asking the registry for a manifest list returns a plain
 `manifest.v2+json` — there is no multi-arch index, so this does not run on a ZimaBoard.
 
+## `prometheus.yml` — the config lives in the image, and a bind mount hides it
+
+[Prometheus](https://prometheus.io) pinned to `prom/prometheus:v3.14.0` — the
+newest stable release as of 2026-08-26 (the `latest` tag resolves to the same
+digest, `sha256:5ce7540c…`, and `/bin/prometheus --version` in that image reports
+`3.14.0`). Two services: a run-once `init` and the app.
+
+Everything below was read out of the image, not out of a template:
+
+```
+docker inspect prom/prometheus:v3.14.0
+  User        nobody               → uid/gid 65534
+  Exposed     9090/tcp
+  Volumes     /prometheus          → the time-series database
+  Entrypoint  ["/bin/prometheus"]
+  Cmd         ["--config.file=/etc/prometheus/prometheus.yml",
+               "--storage.tsdb.path=/prometheus"]
+```
+
+**The trap this package exists for.** Prometheus is installed to scrape *your*
+targets, so `prometheus.yml` has to be editable — but the image already ships one
+at `/etc/prometheus/prometheus.yml`, and mounting a host directory there does not
+add a config, it **hides** the one that is already there. Measured with the app
+service alone against an empty mount: `restarting`, six restarts, `err="open
+/etc/prometheus/prometheus.yml: no such file or directory"`. The second trap sits
+right behind it: ZimaOS creates bind sources as `root:root`, the container runs as
+`nobody`, so with a config in place but the directory still owned by root the next
+failure is `create mmap-ed active query log: open /prometheus/queries.active:
+permission denied` — again a restart loop, while the tile in the grid looks fine.
+
+Both were reproduced separately before the fix was written, so the `init` service
+is a measured answer and not a precaution. It runs the **Prometheus image itself**
+as root, copies the image's own `prometheus.yml` into the mount if and only if the
+file is absent, `chown`s both directories to 65534 and exits. Using the same image
+means the seeded default always belongs to the release that is running, and the
+package pulls no second image.
+
+`command:` repeats the image's own two flags on purpose: Docker's `command`
+**replaces** the image's `Cmd`. Adding only `--web.enable-lifecycle` would
+silently drop `--config.file` and `--storage.tsdb.path`, and Prometheus would fall
+back to its built-in defaults relative to the working directory.
+
+⚠️ **Prometheus has no authentication.** Anyone who reaches port 9090 reads every
+metric and can trigger a config reload. That is upstream's design — it expects a
+reverse proxy in front — and the tip before install says so.
+
+```bash
+python3 zimapp.py validate prometheus.yml
+python3 zimapp.py install  prometheus.yml --host <ip> --user <zimaos-user>
+```
+
+**Verified 2026-08-26 on a ZimaOS v1.7.1-beta1 test box.** `init` exited 0,
+the app has been `running` with 0 restarts, `/DATA/AppData/prometheus/config/prometheus.yml`
+was seeded (1128 bytes, owned by 65534) and the data directory handed over. Not
+"HTTP 200" but the payload: `up{job="prometheus"} = 1`, the active target
+`http://localhost:9090/metrics` reports `up`, and the TSDB writes (`wal`,
+`chunks_head`). From the LAN — not from localhost on the host —
+`http://<box>:9090/` answers 302 to `/query` and the UI renders; the query
+`up` was typed into the web UI and returned its series. The tile is in the grid
+(`status running`, `port 9090`, `index /`) and shows the Prometheus torch, checked
+by looking at the icon rather than at its HTTP status.
+
+Editing was verified against the running process, not against the file:
+`scrape_interval` was changed to `30s`, `POST /-/reload` returned 200 and
+`/api/v1/status/config` — the config Prometheus actually holds — reported `30s`.
+Running `init` a second time left that edit untouched (exit 0, file unchanged), so
+your own configuration survives restarts and reinstalls.
+
+Not verified: arm64 (the manifest lists it, nothing was run on it), behaviour
+behind an HTTPS reverse proxy, alerting against a real Alertmanager, and a version
+upgrade of an existing installation.
+
+
+## `prometheus-exporters.yml` — what Prometheus is supposed to look at
+
+Prometheus alone watches nothing but itself. Measured on the ZimaOS host after
+installing it: of **62 listening ports, exactly one** served a `/metrics`
+endpoint in Prometheus format — Prometheus. This package supplies the two
+targets that make the installation useful:
+
+- `prom/node-exporter:v1.12.1` — the machine (CPU, memory, disks, filesystems,
+  network, load, temperatures), host port 9100
+- `ghcr.io/google/cadvisor:v0.60.5` — the containers, host port 8081 (8080 is
+  taken on ZimaOS), with a small web UI of its own
+
+🔴 **The cAdvisor image moved registries, and the old path still resolves.** The
+current release is `v0.60.5`, but `gcr.io/cadvisor/cadvisor:v0.60.5` does not
+exist — the tag list there ends at **v0.55.1**, while pulls of older tags keep
+working. Upstream mentions it only in passing ("for versions prior to v0.53.0,
+use gcr.io/cadvisor/cadvisor instead"). A compose copied from an older guide
+therefore pins a 2024 release while looking current. This package uses ghcr.io,
+where the tag exists — checked with `docker manifest inspect`, not assumed.
+
+🔴 **node-exporter runs in the host namespaces on purpose** (`network_mode:
+host`, `pid: host`, `/:/host:ro,rslave`, `--path.rootfs=/host`) — upstream's own
+compose example. In a bridge network it would faithfully report *its own
+container* instead of the machine: a failure mode that produces plausible
+numbers and no error. The gegenprobe that rules it out is cheap and was run:
+node-exporter reported 32 cores where `nproc` said 32, the root filesystem byte
+for byte as `df` (2013991550976), and memory byte for byte as `/proc/meminfo`.
+
+🔴 **The two exporters are reachable through different firewall chains, and only
+one of them from the LAN.** cAdvisor publishes a port the ordinary way, so it
+passes `DOCKER-USER`, whose last rule is `RETURN` — reachable. node-exporter
+binds host-natively, so it goes through ZFW's `ZFW-IN`, which ends in `DROP`:
+`*:9100` listens, the host itself gets HTTP 200, and the LAN gets no connection
+at all. That is not a defect to fix — Prometheus reaches both through the docker
+bridge gateway `172.17.0.1`, which was measured from inside the container. The
+result is the better arrangement: the host exporter stays off the LAN entirely.
+
+```bash
+python3 zimapp.py validate prometheus-exporters.yml
+python3 zimapp.py install  prometheus-exporters.yml --host <ip> --user <zimaos-user>
+```
+
+`validate` notes that these bind mounts lie outside `/DATA`. The note is correct
+and expected: for an exporter the host filesystem *is* the payload. Nothing here
+is stateful — remove the app and nothing is lost.
+
+**Verified 2026-08-26 on ZimaOS v1.7.1-beta1.** Both containers `running`, 0
+restarts. cAdvisor serves 10 690 metric lines and sees all **39** running
+containers by name — checked as a set against `docker ps`, not as a count, after
+the first comparison showed 40 and the extra entry turned out to be the unnamed
+root cgroup my own filter had counted. Prometheus scrapes all three jobs `up`.
+Its numbers were cross-checked against the machine: 16 cores (`nproc`), RAM
+33 408 655 360 bytes (`/proc/meminfo`), uptime within 5 s of `/proc/uptime`.
+
+⚠️ Neither exporter has a login, and both describe the machine in detail.
+
+
 ## The notebook — the same warning, after the install
 
 Every installed app has a **Notebook** in its tile context menu: a Markdown note
@@ -1044,6 +1190,25 @@ All verified on the live system, not copied from the docs:
    line, because the effect is invisible everywhere else: the container starts,
    the app status stays `running`, and only the container log knows why nothing
    answers. A `${VAR}` reference is *not* reported here — it has its own message.
+10. 🔴 **ZimaOS fills in four variables, and only on install.** Measured
+    2026-10-12 on v1.8.0-beta2 with a throwaway app and `docker inspect`:
+    `$TZ` (the host's zone), `$PUID`/`$PGID` (`1000`) and `$AppID` (the app
+    name, also in a volume source) arrive filled in — bare or in braces, and
+    case-sensitive (`$appid` arrives empty). **Everything else arrives as an
+    empty string**: `$PORT`, `$DATA_DIR` and `$APP_DATA_DIR`, although ZimaOS
+    lists them as available, and every `${NAME:-default}` — the default is
+    dropped, not used. The validator therefore lets those four through and
+    blocks every other reference, bare `$NAME` included, naming where it sits.
+    ZimaOS stores the substituted values (`TZ: Europe/Berlin`), and an update
+    does not substitute at all — see `update` above.
+11. ⚠️ **A single-file mount becomes a directory.** Measured 2026-10-12:
+    `./nginx.conf:/etc/nginx/nginx.conf` converts to a bind from
+    `/DATA/AppData/<app>/nginx-conf`; ZimaOS creates that as a **directory**,
+    and the container stays `created` forever with *"Are you trying to mount a
+    directory onto a file"* — the app status never says why. The validator
+    warns when a mount target reads like a file name (it cannot inspect the
+    image, so it is a warning, not a block). Prefer environment variables;
+    otherwise put the file in place before installing.
 
 ### Store readiness (v2 app store protocol)
 
@@ -1194,6 +1359,8 @@ rule has to come by there.
 | `onlyoffice.yml` | finished, verified ONLYOFFICE Docs app — one container, the editing engine a file app points at |
 | `kopia.yml` | finished, verified Kopia app — encrypted backup of /DATA, read-only, passwords empty until you set them |
 | `mediacms.yml` | finished, verified MediaCMS app — video portal, six containers; the one where a green curl login was wrong |
+| `prometheus.yml` | finished, verified Prometheus app — metrics server; the one where the config lives in the image |
+| `prometheus-exporters.yml` | finished, verified exporters app — node-exporter + cAdvisor, the targets `prometheus.yml` needs |
 | `paperless-ngx.yml` | the compose the paperless-ngx blueprint generates, as installed |
 | `zimapp-zimaos.yml` | ready-to-install ZimaOS compose on the released image |
 | `Dockerfile`, `zimapp-src.yml` | build and deployment as a ZimaOS app |

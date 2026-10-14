@@ -1,0 +1,195 @@
+# Prometheus — metrics collection and query engine — as a ZimaOS app.
+#
+# Install: ZimaOS App Store → "Install a customized app" → Import this file
+#          (or: python3 zimapp.py install prometheus.yml --host <ip> --user <zimaos-user>)
+#
+# Upstream: https://prometheus.io · image `prom/prometheus`
+#
+# ────────────────────────────────────────────────────────────────────────────
+# WHAT WAS MEASURED IN THE IMAGE (2026-08-26, prom/prometheus:latest,
+# digest sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0,
+# prometheus 3.14.0), because three of the decisions below look arbitrary
+# without it:
+#
+#   docker inspect prom/prometheus:latest
+#     User        nobody          → uid/gid 65534 inside the container
+#     Exposed     9090/tcp
+#     Volumes     /prometheus     → the TSDB, the only state worth keeping
+#     WorkingDir  /prometheus
+#     Entrypoint  ["/bin/prometheus"]
+#     Cmd         ["--config.file=/etc/prometheus/prometheus.yml",
+#                  "--storage.tsdb.path=/prometheus"]
+#   docker run --rm --entrypoint /bin/sh prom/prometheus:latest -c 'id; ls -la /etc/prometheus'
+#     uid=65534(nobody) gid=65534(nobody)
+#     /etc/prometheus/prometheus.yml — 1128 bytes, present IN THE IMAGE
+#
+# Architectures on Docker Hub: amd64, arm64, arm, ppc64le, riscv64, s390x
+# (docker manifest inspect). This package declares the two ZimaOS runs on.
+#
+# ────────────────────────────────────────────────────────────────────────────
+# 🔴 THE TWO TRAPS THIS PACKAGE WORKS AROUND
+#
+#   1. THE CONFIG LIVES IN THE IMAGE, AND A BIND MOUNT HIDES IT.
+#      Prometheus is useless without an editable prometheus.yml — you install it
+#      to scrape *your* targets. But mounting a fresh host directory onto
+#      /etc/prometheus does not "add" a config, it OVERSHADOWS the one the image
+#      ships: the directory is empty, and the container dies immediately with
+#      `error loading config ... no such file or directory`. So the config
+#      cannot simply be mounted; it has to be seeded first.
+#
+#   2. THE CONTAINER RUNS AS nobody(65534), ZimaOS CREATES BIND MOUNTS AS root.
+#      /prometheus is where the time-series database is written. Owned by root
+#      and mounted into a process running as 65534, the first write fails with
+#      `opening storage failed ... permission denied` and the container restarts
+#      forever — while the tile in the grid still looks like an app that exists.
+#
+#   The `init` service below fixes both in one run, and it uses THE PROMETHEUS
+#   IMAGE ITSELF to do it: that way the seeded config is exactly the default of
+#   the matching release rather than a copy of it that ages separately, and the
+#   package pulls no second image. The image is busybox-based, so it has a shell.
+#   The seed is idempotent (`if [ ! -f ... ]`) — your edits survive every restart,
+#   update and reinstall, because the file is only written when it is absent.
+#
+# 🔴 PROMETHEUS HAS NO AUTHENTICATION. Anyone who reaches port 9090 can read
+#   every metric and, because --web.enable-lifecycle is on, trigger a config
+#   reload. That is upstream's design (it expects a reverse proxy in front), not
+#   an oversight of this package. Do not forward this port to the internet.
+#
+# 🔴 `command:` REPEATS THE IMAGE'S OWN TWO FLAGS ON PURPOSE. Docker's `command`
+#   REPLACES the image's Cmd, it does not extend it. Adding only
+#   --web.enable-lifecycle here would silently drop --config.file and
+#   --storage.tsdb.path, and Prometheus would fall back to its built-in defaults
+#   (./prometheus.yml, ./data relative to the working directory). All three flags
+#   are therefore listed together.
+#
+# The image is pinned to v3.14.0, like every other package in this repo, so
+# `zimapp drift` can tell when upstream has moved. `prom/prometheus:v3` would
+# follow minor releases by itself but would make that check meaningless.
+#
+# Retention is left at upstream's default (15 days). To change it, add
+# `--storage.tsdb.retention.time=30d` to the command list below.
+name: prometheus
+services:
+  init:
+    # Runs once before `app`, as root, and exits. Seeds the config and hands both
+    # directories to uid 65534 — see the two traps above.
+    image: prom/prometheus:v3.14.0
+    container_name: prometheus-init
+    user: "0:0"
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - if [ ! -f /seed/prometheus.yml ]; then cp /etc/prometheus/prometheus.yml /seed/prometheus.yml; fi; chown -R 65534:65534 /seed /data
+    volumes:
+      - type: bind
+        source: /DATA/AppData/prometheus/config
+        target: /seed
+      - type: bind
+        source: /DATA/AppData/prometheus/data
+        target: /data
+    restart: "no"
+    network_mode: bridge
+  app:
+    image: prom/prometheus:v3.14.0
+    container_name: prometheus
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    ports:
+      - mode: ingress
+        target: 9090
+        published: "9090"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /DATA/AppData/prometheus/config
+        target: /etc/prometheus
+      - type: bind
+        source: /DATA/AppData/prometheus/data
+        target: /prometheus
+    environment:
+      - TZ=Europe/Berlin
+    restart: unless-stopped
+    network_mode: bridge
+    deploy:
+      resources:
+        limits:
+          memory: 2GB
+          cpus: "2.00"
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/prometheus.png
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: app
+  author: Lintuxer
+  developer: Prometheus Authors
+  category: Developer
+  # 513x512 PNG with transparency — checked by looking at the image, not just at
+  # the HTTP status: it shows the Prometheus torch. The icon.casaos.io variant
+  # exists too but is 250x248, below the 256x256 minimum for ZimaOS tiles.
+  icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/prometheus.png
+  scheme: http
+  hostname: ""
+  id: io.github.chicohaager.prometheus
+  store_app_id: prometheus
+  version: 3.14.0
+  title:
+    en_us: Prometheus
+    custom: Prometheus
+  tagline:
+    en_us: Metrics collection and alerting
+    de_de: Metriken sammeln und auswerten
+  description:
+    en_us: |
+      Prometheus collects metrics from your services over HTTP, stores them in
+      its own time-series database and makes them queryable with PromQL. It ships
+      with a web UI for ad-hoc queries and graphs, and with an alerting rule
+      engine that hands firing alerts to an Alertmanager.
+
+      On first start this app seeds its own default configuration into
+      /DATA/AppData/prometheus/config/prometheus.yml, where Prometheus scrapes
+      only itself. Edit that file to add your own targets, then either restart
+      the app or POST to /-/reload.
+
+      The database lives in /DATA/AppData/prometheus/data and survives updates.
+      There is no authentication — see the tip before installing.
+    de_de: |
+      Prometheus sammelt Metriken per HTTP von deinen Diensten, legt sie in einer
+      eigenen Zeitreihen-Datenbank ab und macht sie mit PromQL abfragbar. Die
+      Weboberfläche erlaubt Abfragen und Diagramme, dazu kommt eine Regel-Engine
+      für Alarme, die an einen Alertmanager übergeben werden.
+
+      Beim ersten Start legt diese App ihre Standard-Konfiguration unter
+      /DATA/AppData/prometheus/config/prometheus.yml an; dort überwacht sich
+      Prometheus zunächst nur selbst. Trage dort deine eigenen Ziele ein und
+      starte die App neu oder rufe /-/reload auf.
+
+      Die Datenbank liegt unter /DATA/AppData/prometheus/data und übersteht
+      Updates. Eine Anmeldung gibt es nicht — siehe den Hinweis vor der
+      Installation.
+  tips:
+    before_install:
+      en_us: |
+        **No login.** Prometheus ships without authentication: everyone who can
+        reach port 9090 on this machine can read all metrics and reload the
+        configuration. Keep the port inside your LAN, or put an authenticating
+        reverse proxy in front of it.
+
+        **Your configuration:** `/DATA/AppData/prometheus/config/prometheus.yml`
+        is created on first start and is never overwritten afterwards.
+      de_de: |
+        **Kein Login.** Prometheus bringt keine Anmeldung mit: wer Port 9090
+        erreicht, liest alle Metriken und kann die Konfiguration neu laden. Halte
+        den Port im LAN oder setze einen authentifizierenden Reverse-Proxy davor.
+
+        **Deine Konfiguration:** `/DATA/AppData/prometheus/config/prometheus.yml`
+        wird beim ersten Start angelegt und danach nie überschrieben.
+  index: /
+  is_uncontrolled: false
+  port_map: "9090"

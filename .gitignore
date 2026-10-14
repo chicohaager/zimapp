@@ -50,6 +50,16 @@
 # through `zimapp update`, exactly the way a user sets them.
 !kopia.yml
 
+# prometheus.yml: same family — the converter cannot produce it, because the
+# package's whole point is a hand-written init service that seeds the config the
+# image hides behind a bind mount. It carries NO secret of any kind: Prometheus
+# has no credentials at all, and the file contains no host address.
+!prometheus.yml
+# prometheus-exporters.yml: the companion package, also hand-wired (host
+# namespaces, five host mounts). No secrets either — exporters have no logins.
+# The only address in it is the docker bridge default 172.17.0.1, in a comment.
+!prometheus-exporters.yml
+
 __pycache__/
 *.pyc
 gen.log

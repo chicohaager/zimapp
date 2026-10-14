@@ -326,6 +326,31 @@ def compose_from_dockerfile(meta, image, service_name="app"):
 
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?]([^}]*))?\}")
 
+# Any variable reference compose would substitute: ${NAME}, ${NAME:-x} or bare
+# $NAME. The '$$' escape is matched first so it is never read as a reference.
+REF_RE = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+# The variables the ZimaOS install API fills in itself, bare or braced, and
+# case-sensitive ($appid arrives empty). Measured 2026-10-12 on nas-test,
+# v1.8.0-beta2, with a throwaway app and `docker inspect`: TZ = the host zone,
+# PUID/PGID = 1000, AppID = the app name (also in a volume source). Everything
+# else arrives EMPTY — including $PORT, $DATA_DIR and $APP_DATA_DIR, which the
+# ZimaOS docs list, and including any ${NAME:-default}: the default is dropped.
+# ZimaOS stores the substituted values, so the stored compose says
+# 'TZ: Europe/Berlin', not '$TZ'. ($USER=root and $LANG=C.UTF-8 also came
+# through; they are left out on purpose — no app should take them from ZimaOS.)
+ZIMAOS_VARIABLES = ("TZ", "PUID", "PGID", "AppID")
+
+# Listed as available by ZimaOS, measured empty — named in the error so nobody
+# takes the list at its word.
+ZIMAOS_LISTED_BUT_EMPTY = ("PORT", "DATA_DIR", "APP_DATA_DIR")
+
+
+def variable_refs(value):
+    """Names of every variable reference in a string, in order ('$$' excluded)."""
+    return [m.group(1) or m.group(2) for m in REF_RE.finditer(value)
+            if m.group(0) != "$$"]
+
 
 def parse_dotenv(text):
     """Read KEY=VALUE from a .env file (ignoring comments and 'export')."""
@@ -492,6 +517,8 @@ def find_variables(text):
     """
     found = {}
     for name, default in VAR_RE.findall(text):
+        if name in ZIMAOS_VARIABLES:
+            continue      # ZimaOS fills it at install time — nothing to ask for
         entry = found.setdefault(name, {"name": name, "default": None, "secret": False})
         if default and entry["default"] is None:
             entry["default"] = default
@@ -511,6 +538,10 @@ def resolve_variables(text, values, autofill_secrets=True):
         name, default = match.group(1), match.group(2)
         if values.get(name):
             return str(values[name])
+        if name in ZIMAOS_VARIABLES:
+            # Left for ZimaOS: it fills in the box's own value, where a default
+            # like ${TZ:-Etc/UTC} would pin every install to one zone.
+            return "${%s}" % name
         if default:
             return default
         if autofill_secrets and any(h in name.lower() for h in SECRET_HINTS):
@@ -1075,7 +1106,9 @@ def convert(doc, meta, options=None):
                 )
 
         if not any(str(e).startswith("TZ=") for e in env):
-            env.append(f"TZ={meta.get('timezone', 'Europe/Berlin')}")
+            # ZimaOS fills $TZ with the box's own zone (measured 2026-10-12); a
+            # fixed zone here gave every install, anywhere, Europe/Berlin.
+            env.append(f"TZ={meta.get('timezone') or '$TZ'}")
         out["environment"] = env
 
         out.setdefault("restart", "unless-stopped")
@@ -1271,6 +1304,22 @@ def framework_checks(services):
     return problems, warnings
 
 
+def looks_like_file_target(target):
+    """True if a mount target's last part reads like a file name (nginx.conf).
+
+    A name, not a measurement — the image is not inspected — so it only ever
+    feeds a warning. '.d' directories (conf.d) are left out.
+    """
+    last = str(target or "").rstrip("/").rsplit("/", 1)[-1]
+    return bool(re.search(r"[^.]\.[A-Za-z0-9]{1,5}$", last)) and not last.endswith(".d")
+
+
+def _has_literal_dollar(value):
+    """True if a '$' in `value` is text rather than a variable reference."""
+    rest = REF_RE.sub(lambda m: m.group(0) if m.group(0) == "$$" else "", value)
+    return "$" in rest
+
+
 def dollar_findings(doc, limit=3):
     """Every literal '$' in a value — it does not survive the install API.
 
@@ -1284,6 +1333,10 @@ def dollar_findings(doc, limit=3):
     Doubling the escape ('$$$$') repairs the ZimaOS path and breaks a plain
     'docker compose up', so the only value that is right on both is one without
     a '$' at all. Same for a generated password that happens to contain one.
+    Re-measured 2026-10-12 on v1.8.0-beta2 (nas-test): 'a$$b' arrived as 'a'.
+
+    A variable reference ($TZ, ${TAG}) is not a literal — validate() judges
+    those on their own, so they are not reported twice.
 
     Returns [(path, value)], at most `limit` entries.
     """
@@ -1298,8 +1351,8 @@ def dollar_findings(doc, limit=3):
         elif isinstance(node, list):
             for i, v in enumerate(node):
                 walk(v, f"{path}[{i}]")
-        elif isinstance(node, str) and "$" in VAR_RE.sub("", node):
-            line = next((l for l in node.splitlines() if "$" in VAR_RE.sub("", l)), node)
+        elif isinstance(node, str) and _has_literal_dollar(node):
+            line = next((l for l in node.splitlines() if _has_literal_dollar(l)), node)
             hits.append((path, line.strip()))
 
     walk(doc, "")
@@ -1325,6 +1378,25 @@ def english_text(block):
     return ""
 
 
+def _scalars_with_path(node, path=""):
+    """(path, text) for every scalar of the parsed document — keys and values.
+
+    Used to look for variable references exactly where one can take effect.
+    The raw text is no good for that: it also holds comments, and those never
+    reach the compose parser.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            sub = f"{path}.{key}" if path else str(key)
+            yield sub, str(key)
+            yield from _scalars_with_path(value, sub)
+    elif isinstance(node, (list, tuple)):
+        for i, value in enumerate(node):
+            yield from _scalars_with_path(value, f"{path}[{i}]")
+    elif node is not None and not isinstance(node, bool):
+        yield path, str(node)
+
+
 def validate(text):
     """Checks exactly those traps that ZimaOS acknowledges silently or cryptically.
 
@@ -1333,19 +1405,39 @@ def validate(text):
     """
     problems, warnings = [], []
 
-    unresolved = sorted({m.group(1) for m in VAR_RE.finditer(text)})
-    if unresolved:
-        problems.append(
-            "Unresolved variables: " + ", ".join("${%s}" % v for v in unresolved) +
-            " — ZimaOS does not ship a .env, the stack starts up faulty with these."
-        )
-
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError as e:
         return [f"YAML is not parsable: {e}"], warnings
     if not isinstance(doc, dict):
         return ["YAML contains no mapping at the top level."], warnings
+
+    # Variable references are searched in the SCALARS of the parsed document,
+    # not in the raw text. Reason (measured 2026-08-24): a '${...}' in a comment
+    # was reported as a blocker — but a comment cannot start a stack faulty.
+    # Cutting '#' off line by line would be wrong, because a '#' inside quotes
+    # is text; the parser already makes that distinction.
+    #
+    # Bare $NAME counts too, and ZimaOS's own variables do not (see
+    # ZIMAOS_VARIABLES — measured 2026-10-12: everything else arrives empty,
+    # a ${NAME:-default} included).
+    unresolved = {}          # name -> first place it occurs
+    for path, scalar in _scalars_with_path(doc):
+        for name in variable_refs(scalar):
+            if name not in ZIMAOS_VARIABLES:
+                unresolved.setdefault(name, path)
+    if unresolved:
+        listed = [v for v in sorted(unresolved) if v in ZIMAOS_LISTED_BUT_EMPTY]
+        problems.append(
+            "Unresolved variables: " +
+            ", ".join("${%s} (%s)" % (v, unresolved[v]) for v in sorted(unresolved)) +
+            " — ZimaOS ships no .env and fills in only " +
+            ", ".join("$" + v for v in ZIMAOS_VARIABLES) +
+            "; everything else arrives as an empty string, a ':-default' included "
+            "(measured 2026-10-12, v1.8.0-beta2)." +
+            (f" {', '.join('$' + v for v in listed)}: listed by ZimaOS as available, "
+             f"measured empty." if listed else "")
+        )
 
     dollars = dollar_findings(doc)
     if dollars:
@@ -1467,6 +1559,14 @@ def validate(text):
                 warnings.append(f"{name}: bind mount {source} lies outside /DATA — not persistence-safe (Rule 7).")
             if re.match(r"^/media/sd[a-z]", str(source)):
                 warnings.append(f"{name}: {source} uses a drive letter — breaks after a reboot. Use a UUID path.")
+            target = v.get("target") if isinstance(v, dict) else (str(v).split(":") + [""])[1]
+            if looks_like_file_target(target) and str(source).startswith("/DATA/AppData/"):
+                warnings.append(
+                    f"{name}: '{target}' looks like a single FILE, mounted from {source}. If "
+                    f"that file does not exist on the host before the install, ZimaOS creates a "
+                    f"directory there and the container never starts — it stays 'created' with "
+                    f"'Are you trying to mount a directory onto a file' (measured 2026-10-12). "
+                    f"Prefer environment variables; otherwise the file has to be put in place first.")
 
         limits = ((svc.get("deploy") or {}).get("resources") or {}).get("limits") or {}
         for field in ("memory", "cpus"):
@@ -2395,6 +2495,83 @@ def _flatten(value, prefix=""):
     return {prefix: value}
 
 
+def fill_zimaos_variables(desired, installed):
+    """`desired` with $TZ/$PUID/$PGID/$AppID replaced by what ZimaOS put in.
+
+    ZimaOS stores the substituted values ('TZ: Europe/Berlin'), not the
+    reference — so a compose that says 'TZ=$TZ' would differ from its own
+    installed copy forever, and wait_for_update would never report it applied.
+    The update path needs the same, for a harder reason: an update (PUT) does
+    NOT substitute — measured 2026-10-12, nas-test, v1.8.0-beta2: after a PUT the
+    container ran with the literal 'TZ=$TZ' and 'PUID=${PUID}'. See
+    text_for_update().
+
+    The values are taken from the installed app itself: $AppID is its name, the
+    others are read where `desired` uses the bare reference as a whole env
+    value (TZ=$TZ). A variable that cannot be learned that way stays as it is
+    and shows up in the diff — better a visible line than a guessed value.
+    """
+    if not isinstance(desired, dict):
+        return desired
+    values = {}
+    if (installed or {}).get("name"):
+        values["AppID"] = str(installed["name"])
+    have = installed_env(installed)
+    for service, svc in (desired.get("services") or {}).items():
+        for key, value in _env_dict((svc or {}).get("environment")).items():
+            refs = variable_refs(str(value or ""))
+            whole = REF_RE.fullmatch(str(value or ""))
+            stored = (have.get(service) or {}).get(key)
+            # A stored value that still holds a '$' is not ZimaOS's answer but
+            # a reference an earlier update left unsubstituted — never learn it.
+            if whole and refs and refs[0] in ZIMAOS_VARIABLES and \
+                    stored not in (None, "") and "$" not in str(stored):
+                values.setdefault(refs[0], str(stored))
+    if not values:
+        return desired
+
+    def sub(m):
+        name = m.group(1) or m.group(2)
+        return values.get(name, m.group(0)) if name else m.group(0)
+
+    def walk(node):
+        if isinstance(node, dict):
+            return {k: walk(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        if isinstance(node, str):
+            return REF_RE.sub(sub, node)
+        return node
+
+    return walk(desired)
+
+
+def text_for_update(text, installed):
+    """The compose to PUT for an update, with ZimaOS's variables filled in.
+
+    Only the install substitutes $TZ/$PUID/$PGID/$AppID; an update sends the
+    text as it is, and the container then gets the literal '$TZ' (measured
+    2026-10-12). So the values the installed app already has are written in
+    here. A text without such a reference is returned untouched; one whose
+    reference cannot be learned from the installation is refused, since
+    sending it would break the app without a word.
+    """
+    if not any(name in ZIMAOS_VARIABLES
+               for _, scalar in _scalars_with_path(yaml.safe_load(text))
+               for name in variable_refs(scalar)):
+        return text
+    doc = fill_zimaos_variables(yaml.safe_load(text), installed)
+    left = sorted({name for _, scalar in _scalars_with_path(doc)
+                   for name in variable_refs(scalar) if name in ZIMAOS_VARIABLES})
+    if left:
+        raise ConvertError(
+            "An update does not fill in " + ", ".join("$" + v for v in left) +
+            " — only a fresh install does (measured 2026-10-12, v1.8.0-beta2), and the "
+            "installed app shows no value to take it from. Write the value into the "
+            "compose instead, e.g. TZ=Europe/Berlin.")
+    return dump(doc)
+
+
 def compose_diff(installed, desired):
     """What would change, field by field.
 
@@ -2402,7 +2579,7 @@ def compose_diff(installed, desired):
     add/remove/change. Both documents go through normalize_for_compare first.
     """
     left = _flatten(normalize_for_compare(installed))
-    right = _flatten(normalize_for_compare(desired))
+    right = _flatten(normalize_for_compare(fill_zimaos_variables(desired, installed)))
     changes = []
     for path in sorted(set(left) | set(right)):
         old, new = left.get(path, KeyError), right.get(path, KeyError)
@@ -2625,8 +2802,29 @@ def running_mismatch(desired, containers):
     return problems
 
 
+def changed_services(changes):
+    """Services a compose_diff touches — the ones an update must recreate."""
+    return sorted({c["path"].split(".")[1] for c in changes
+                   if c["path"].startswith("services.") and c["path"].count(".") >= 1})
+
+
+def not_recreated(previous_ids, containers, services):
+    """Services from `services` still running the container they ran before.
+
+    Needed because neither the stored compose nor the image can witness an
+    environment-only change: measured 2026-10-12 (nas-test), the stored compose
+    showed MARK=v3 and the image matched while the container still ran MARK=v2;
+    the new one started seconds later. A new container ID is the witness.
+    """
+    return [f"{s}: still the old container {str(previous_ids[s])[:12]} — the change "
+            f"has not been carried out yet"
+            for s in services
+            if previous_ids.get(s) and (containers.get(s) or {}).get("id") == previous_ids[s]]
+
+
 def wait_for_update(host, name, desired, user=None, password=None, token=None,
-                    timeout=180, interval=3, on_progress=None):
+                    timeout=180, interval=3, on_progress=None,
+                    previous_ids=None, recreate=()):
     """Wait until the app REALLY runs the new definition.
 
     Four things were measured on the live system on 2026-07-21, and each of them
@@ -2647,6 +2845,10 @@ def wait_for_update(host, name, desired, user=None, password=None, token=None,
     runs. So the signal is "stored compose matches AND every service runs the
     image it should, in state running".
 
+    That still misses a change that leaves the image alone (an environment
+    value): pass the container IDs from before the PUT as `previous_ids` and
+    the changed services as `recreate`, and those must run a NEW container.
+
     Returns a dict with applied / remaining / running_problems / status / waited.
     """
     token = token or login(host, user, password)
@@ -2657,6 +2859,8 @@ def wait_for_update(host, name, desired, user=None, password=None, token=None,
         try:
             containers, token = running_containers(host, name, token=token)
             problems = running_mismatch(desired, containers)
+            if previous_ids:
+                problems += not_recreated(previous_ids, containers, recreate)
         except ConvertError as e:
             problems = [str(e)]
         if on_progress:

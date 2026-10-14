@@ -1,0 +1,191 @@
+# Prometheus exporters — the two targets a Prometheus install actually needs —
+# as one ZimaOS app.
+#
+# Install: ZimaOS App Store → "Install a customized app" → Import this file
+#          (or: python3 zimapp.py install prometheus-exporters.yml --host <ip> --user <zimaos-user>)
+#
+# Companion to `prometheus.yml` in this repo. Prometheus on its own scrapes
+# nothing but itself — measured on a real ZimaOS host (v1.7.1-beta1, 2026-08-26):
+# of 62 listening ports exactly ONE served a /metrics endpoint in Prometheus
+# format, and that was Prometheus. This package supplies the other two:
+#
+#   node-exporter  → the host: CPU, memory, disks, filesystems, network,
+#                    load, temperatures, systemd units
+#   cadvisor       → the containers: per-container CPU, memory, network, disk I/O
+#
+# ────────────────────────────────────────────────────────────────────────────
+# WHAT WAS MEASURED (2026-08-26)
+#
+#   docker inspect prom/node-exporter:v1.12.1
+#     User nobody · Exposed 9100/tcp · Entrypoint ["/bin/node_exporter"]
+#   docker inspect ghcr.io/google/cadvisor:v0.60.5
+#     User (root) · Exposed 8080/tcp · Entrypoint ["/usr/bin/entrypoint.sh"]
+#   Both images: amd64 and arm64.
+#   On the ZimaOS host: `docker info -f '{{.DockerRootDir}}'` → /var/lib/docker
+#   (checked rather than assumed — the mount below depends on it), cgroup v2
+#   (`stat -fc %T /sys/fs/cgroup` → cgroup2fs), /dev/disk present.
+#
+# 🔴 THE cAdvisor IMAGE MOVED REGISTRIES, AND THE OLD ONE STILL RESOLVES.
+#   The current release is v0.60.5, but `gcr.io/cadvisor/cadvisor:v0.60.5` does
+#   NOT exist: the tag list on gcr.io ends at v0.55.1, while pulls of the old
+#   path keep working for the old tags. Upstream's own docs say it in passing —
+#   "for versions prior to v0.53.0, use gcr.io/cadvisor/cadvisor instead". So a
+#   compose copied from an older guide silently pins a release from 2024 while
+#   looking perfectly current. This package uses ghcr.io, where v0.60.5 exists.
+#
+# 🔴 WHY THESE MOUNTS, AND WHY THEY ARE NOT "PERSISTENCE-SAFE".
+#   `zimapp validate` will note that these bind mounts lie outside /DATA. That
+#   note is correct and expected here: for an exporter the host filesystem IS
+#   the payload, not the data to keep. Nothing in this app is stateful — delete
+#   it and nothing is lost. All host mounts are read-only except /var/run, which
+#   cAdvisor's own documentation requires as rw.
+#
+# 🔴 node-exporter RUNS IN THE HOST NAMESPACES ON PURPOSE (`network_mode: host`,
+#   `pid: host`, `/:/host:ro,rslave` plus `--path.rootfs=/host`) — this is
+#   upstream's own compose example, not an invention. In a bridge network it
+#   would faithfully report the metrics of its own container instead of the
+#   machine, which is the failure mode that looks like it works.
+#
+# 🔴 PORTS ARE EXPOSED WITHOUT AUTHENTICATION. node-exporter answers on host
+#   port 9100, cAdvisor on 8081 (8080 is taken on ZimaOS). Neither has a login,
+#   and both describe the machine in detail. On ZimaOS a port that ZFW does not
+#   manage falls through to the chain's final RETURN, i.e. it is reachable from
+#   anywhere the host is — see the ZFW rule in the ZimaOS docs (§8.4) and
+#   restrict both ports to your LAN if that matters to you.
+name: prometheus-exporters
+services:
+  node-exporter:
+    image: prom/node-exporter:v1.12.1
+    container_name: node-exporter
+    command:
+      - --path.rootfs=/host
+    network_mode: host
+    pid: host
+    volumes:
+      - type: bind
+        source: /
+        target: /host
+        read_only: true
+        bind:
+          propagation: rslave
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256MB
+          cpus: "1.00"
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/cadvisor.png
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.60.5
+    container_name: cadvisor
+    ports:
+      - mode: ingress
+        target: 8080
+        published: "8081"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /
+        target: /rootfs
+        read_only: true
+      - type: bind
+        source: /var/run
+        target: /var/run
+      - type: bind
+        source: /sys
+        target: /sys
+        read_only: true
+      - type: bind
+        source: /var/lib/docker
+        target: /var/lib/docker
+        read_only: true
+      - type: bind
+        source: /dev/disk
+        target: /dev/disk
+        read_only: true
+    environment:
+      - TZ=Europe/Berlin
+    restart: unless-stopped
+    network_mode: bridge
+    deploy:
+      resources:
+        limits:
+          memory: 512MB
+          cpus: "1.00"
+    labels:
+      icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/cadvisor.png
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: cadvisor
+  author: Lintuxer
+  developer: Prometheus Authors / Google
+  category: Developer
+  id: io.github.chicohaager.prometheus-exporters
+  store_app_id: prometheus-exporters
+  version: 0.60.5
+  icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/cadvisor.png
+  scheme: http
+  hostname: ""
+  title:
+    en_us: Prometheus Exporters
+    custom: Prometheus Exporters
+  tagline:
+    en_us: Host and container metrics for Prometheus
+    de_de: Host- und Container-Metriken für Prometheus
+  description:
+    en_us: |
+      The two exporters a Prometheus installation needs to see anything beyond
+      itself: node-exporter serves host metrics (CPU, memory, disks, network,
+      load, temperatures) on port 9100, cAdvisor serves per-container metrics on
+      port 8081 and brings a small web UI of its own.
+
+      Point Prometheus at them by adding two scrape jobs to
+      /DATA/AppData/prometheus/config/prometheus.yml and reloading. From inside
+      the Prometheus container the host is reachable at the docker bridge
+      gateway, usually 172.17.0.1.
+
+      Nothing here stores data — this app can be removed without losing
+      anything. Neither exporter has a login; see the tip before installing.
+    de_de: |
+      Die zwei Exporter, die eine Prometheus-Installation braucht, um mehr als
+      sich selbst zu sehen: node-exporter liefert Host-Metriken (CPU, Speicher,
+      Platten, Netzwerk, Last, Temperaturen) auf Port 9100, cAdvisor liefert
+      Metriken je Container auf Port 8081 und bringt eine eigene kleine
+      Weboberfläche mit.
+
+      Richte Prometheus darauf aus, indem du zwei Scrape-Jobs in
+      /DATA/AppData/prometheus/config/prometheus.yml einträgst und neu lädst.
+      Aus dem Prometheus-Container ist der Host über das Docker-Bridge-Gateway
+      erreichbar, üblicherweise 172.17.0.1.
+
+      Diese App speichert nichts — sie lässt sich ohne Datenverlust entfernen.
+      Keiner der beiden Exporter hat eine Anmeldung, siehe den Hinweis vor der
+      Installation.
+  tips:
+    before_install:
+      en_us: |
+        **No login, and both ports describe your machine in detail.**
+        node-exporter answers on port 9100, cAdvisor on 8081. If that matters to
+        you, restrict both ports to your LAN in the firewall.
+
+        **These containers read the host on purpose:** the root filesystem,
+        /sys and the docker directory are mounted read-only, /var/run as
+        read-write, and node-exporter runs in the host's network and PID
+        namespaces. That is what makes the metrics describe the machine instead
+        of a container.
+      de_de: |
+        **Kein Login, und beide Ports beschreiben deine Maschine im Detail.**
+        node-exporter antwortet auf Port 9100, cAdvisor auf 8081. Wenn dir das
+        wichtig ist, beschränke beide Ports in der Firewall auf dein LAN.
+
+        **Diese Container lesen den Host absichtlich:** Wurzeldateisystem, /sys
+        und das Docker-Verzeichnis sind nur lesend eingehängt, /var/run
+        schreibend, und node-exporter läuft im Netzwerk- und PID-Namensraum des
+        Hosts. Genau das sorgt dafür, dass die Metriken die Maschine beschreiben
+        und nicht einen Container.
+  index: /
+  is_uncontrolled: false
+  port_map: "8081"

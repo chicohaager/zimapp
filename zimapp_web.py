@@ -427,8 +427,10 @@ def _update_target(payload):
 
 def api_update_diff(payload):
     """What would change on the installation. Reads, sends nothing."""
-    host, user, password, name, _, desired = _update_target(payload)
+    host, user, password, name, text, _ = _update_target(payload)
     installed, status, _ = core.installed_compose(host, name, user, password)
+    # An update does not substitute $TZ & co. — only an install does.
+    desired = core.yaml.safe_load(core.text_for_update(text, installed))
     return {"name": name, "app_status": status,
             "changes": core.compose_diff(installed, desired),
             "not_compared": core.SERVICE_X_CASAOS_NOTE}
@@ -441,17 +443,22 @@ def api_update_apply(payload):
     not a receipt. HTTP 200 from ZimaOS means 'accepted', and a change it cannot
     carry out looks exactly the same from there.
     """
-    host, user, password, name, text, desired = _update_target(payload)
+    host, user, password, name, text, _ = _update_target(payload)
     installed, _, token = core.installed_compose(host, name, user, password)
+    text = core.text_for_update(text, installed)
+    desired = core.yaml.safe_load(text)
     changes = core.compose_diff(installed, desired)
     if not changes:
         return {"name": name, "sent": False, "applied": True, "changes": [],
                 "message": f"'{name}' already matches — nothing was sent."}
+    before, token = core.running_containers(host, name, token=token)
     status, body, token = core.apply_update(host, name, text, token=token)
     if status != 200:
         raise core.ConvertError(f"ZimaOS refused the change (HTTP {status}): {body[:300]}")
     result = core.wait_for_update(host, name, desired, token=token,
-                                  timeout=int(payload.get("timeout") or 180))
+                                  timeout=int(payload.get("timeout") or 180),
+                                  previous_ids={s: c["id"] for s, c in before.items()},
+                                  recreate=core.changed_services(changes))
     return {"name": name, "sent": True, "changes": changes, "http": status,
             "applied": result["applied"], "waited": result["waited"],
             "remaining": result["remaining"],

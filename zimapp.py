@@ -425,6 +425,10 @@ def cmd_update(args):
     print(f"Installed: {args.name} — status {status}", file=sys.stderr)
 
     text, origin, _ = _update_source(args, installed)
+    try:
+        text = core.text_for_update(text, installed)
+    except ConvertError as e:
+        die(str(e))
     problems, warnings = core.validate(text)
     report(problems, warnings)
     if problems:
@@ -462,6 +466,7 @@ def cmd_update(args):
         print("\nNothing was sent (dry run). Add --apply to apply it.")
         sys.exit(2)          # 2 = there are differences, for scripted drift checks
 
+    before, token = core.running_containers(args.host, args.name, token=token)
     status_code, raw, token = core.apply_update(args.host, args.name, text, token=token)
     print(f"\nHTTP {status_code}: {raw[:200]}")
     if status_code != 200:
@@ -474,6 +479,8 @@ def cmd_update(args):
     print("Waiting until the app really runs it (200 means accepted, not done)…")
     result = core.wait_for_update(
         args.host, args.name, desired, token=token, timeout=args.wait_timeout,
+        previous_ids={s: c["id"] for s, c in before.items()},
+        recreate=core.changed_services(changes),
         on_progress=lambda w, s, n, probs: print(
             f"  t+{w:>4}s  status {s}, {n} difference(s) in the stored compose"
             + (f", {len(probs)} service(s) not running it yet" if probs else ", containers match")),
@@ -493,7 +500,7 @@ def cmd_update(args):
             f"GET /v2/app_management/compose/{args.name}/logs")
 
     print(f"Applied after {result['waited']}s — stored compose matches and every service "
-          f"runs the image it should.")
+          f"runs the image it should, changed services in a new container.")
     # Same as install: if the app has a blueprint, its expectations are what
     # makes "it works" checkable. An update that leaves the app broken should
     # not end in a success message.
