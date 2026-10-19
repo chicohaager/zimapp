@@ -2177,6 +2177,25 @@ class UpdateReviewFindings(unittest.TestCase):
             "limits": {"memory": "1GB", "cpus": "1.00"}}}}}}
         self.assertEqual(core.compose_diff(stored, sent), [])
 
+    def test_what_zimaos_adds_on_update_is_no_difference(self):
+        # Measured 2026-10-19 on nas-main (casadrop 2.5.1 -> 2.5.3): after the PUT the stored compose
+        # had `is_uncontrolled: false` and the app icon as a label on a service that had none.
+        icon = "http://192.168.50.23:8086/static/logo.png"
+        sent = {"services": {"app": {"image": "x:2", "labels": {"icon": icon}}, "clamav": {"image": "c:1"}},
+                "x-casaos": {"icon": icon, "main": "app"}}
+        stored = {"services": {"app": {"image": "x:2", "labels": {"icon": icon}},
+                               "clamav": {"image": "c:1", "labels": {"icon": icon}}},
+                  "x-casaos": {"icon": icon, "main": "app", "is_uncontrolled": False}}
+        self.assertEqual(core.compose_diff(stored, sent), [])
+
+    def test_a_real_label_or_flag_change_is_still_a_difference(self):
+        icon = "http://h/logo.png"
+        sent = {"services": {"app": {"image": "x:2"}}, "x-casaos": {"icon": icon}}
+        other_icon = {"services": {"app": {"image": "x:2", "labels": {"icon": "http://h/other.png"}}}, "x-casaos": {"icon": icon}}
+        uncontrolled = {"services": {"app": {"image": "x:2"}}, "x-casaos": {"icon": icon, "is_uncontrolled": True}}
+        self.assertTrue(core.compose_diff(other_icon, sent))
+        self.assertTrue(core.compose_diff(uncontrolled, sent))
+
     def test_normalising_does_not_change_the_document_it_was_given(self):
         doc = {"services": {"app": {"deploy": {"placement": {}, "resources": {
             "limits": {"memory": "1GB"}}}}}}

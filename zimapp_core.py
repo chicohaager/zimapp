@@ -2422,8 +2422,11 @@ def normalize_for_compare(doc):
     shows changes that someone actually made — not the storage format.
     """
     doc = doc or {}
+    # `is_uncontrolled: false` writes ZimaOS itself on an update (measured 2026-10-19, casadrop on nas-main);
+    # true is a real setting and stays.
     x_casaos = {k: v for k, v in (doc.get("x-casaos") or {}).items()
-                if k not in X_CASAOS_ADDED_BY_ZIMAOS}
+                if k not in X_CASAOS_ADDED_BY_ZIMAOS and not (k == "is_uncontrolled" and v is False)}
+    app_icon = (doc.get("x-casaos") or {}).get("icon")
     out = {"name": doc.get("name"), "services": {}, "x-casaos": x_casaos}
 
     for name, svc in (doc.get("services") or {}).items():
@@ -2434,6 +2437,11 @@ def normalize_for_compare(doc):
                 continue          # ZimaOS adds these as null
             if key == "x-casaos":
                 continue          # not returned by the API — see SERVICE_X_CASAOS_NOTE
+            if key == "labels" and isinstance(value, dict) and app_icon and value.get("icon") == app_icon:
+                # ZimaOS copies the app icon onto every service as a label (measured 2026-10-19)
+                value = {k: v for k, v in value.items() if k != "icon"}
+                if not value:
+                    continue
             if key == "environment":
                 clean["environment"] = _env_dict(value)
             elif key == "ports":
