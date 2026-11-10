@@ -2839,7 +2839,13 @@ def running_mismatch(desired, containers):
         if actual is None:
             problems.append(f"{service}: no container at all")
             continue
-        if _image_key(actual["image"]) != want:
+        have = _image_key(actual["image"])
+        if "@" in want and "@" not in have:
+            # The containers API reports 'docker.io/valkey/valkey:9' for a service pinned to
+            # 'valkey/valkey:9@sha256:…' (Immich on nas-main, 2026-11-10): it carries no digest, so
+            # only name and tag can be compared — a reported different digest still mismatches.
+            want = _image_key(want.split("@", 1)[0])
+        if have != want:
             problems.append(f"{service}: runs {actual['image'] or '(none)'}, should run {want}")
         elif actual["state"] != "running":
             problems.append(f"{service}: state '{actual['state'] or '?'}' ({actual['status']})"

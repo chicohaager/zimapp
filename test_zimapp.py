@@ -2254,6 +2254,20 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertIn("db", problems[0])
         self.assertIn("no longer has that service", problems[0])
 
+    def test_a_digest_pinned_image_matches_the_name_the_api_reports(self):
+        # Immich update on nas-main, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
+        # containers API reports 'docker.io/valkey/valkey:9' (no digest) — update --apply failed and
+        # Hermes rolled Immich back although redis ran exactly that image.
+        pin = "valkey/valkey:9@sha256:3eeb09785cd61ec8e3be35f8804c8892080f3ca21934d628abc24ee4ed1698f6"
+        up = {"state": "running", "status": "Up", "exit_code": 0, "health": "", "id": "1"}
+        self.assertEqual(core.running_mismatch({"services": {"redis": {"image": pin}}},
+                                               {"redis": dict(up, image="docker.io/valkey/valkey:9")}), [])
+        # a different name or tag is still a mismatch, and so is a different reported digest
+        self.assertTrue(core.running_mismatch({"services": {"redis": {"image": pin}}},
+                                              {"redis": dict(up, image="docker.io/valkey/valkey:8")}))
+        self.assertTrue(core.running_mismatch({"services": {"redis": {"image": pin}}},
+                                              {"redis": dict(up, image="valkey/valkey:9@sha256:" + "0" * 64)}))
+
     def test_a_secret_that_moves_to_a_renamed_service_is_called_out(self):
         doc = {"services": {"database": {"environment": ["POSTGRES_PASSWORD=fresh"]}}}
         installed = {"services": {"db": {"environment": {"POSTGRES_PASSWORD": "old"}}}}
