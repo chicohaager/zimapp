@@ -2430,6 +2430,20 @@ def _volume_key(entry):
     return (parts[1] if len(parts) > 1 else parts[0], parts[0], "bind")
 
 
+DURATION_KEYS = ("interval", "timeout", "start_period", "start_interval")
+
+
+def _duration_seconds(value):
+    """'1m0s', '60s', '1m30s', '500ms', 60 → seconds as float; anything else stays as it is."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    m = re.fullmatch(r"\s*((?:\d+(?:\.\d+)?(?:h|ms|m|s|us|ns))+)\s*", str(value))
+    if not m:
+        return value
+    factor = {"h": 3600, "m": 60, "s": 1, "ms": 0.001, "us": 1e-6, "ns": 1e-9}
+    return round(sum(float(n) * factor[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)(h|ms|m|s|us|ns)", m.group(1))), 9)
+
+
 def normalize_for_compare(doc):
     """A compose document reduced to what can honestly be compared.
 
@@ -2464,7 +2478,15 @@ def normalize_for_compare(doc):
             elif key == "volumes":
                 clean["volumes"] = sorted(_volume_key(v) for v in value or [])
             elif key == "networks":
-                clean["networks"] = sorted(value.keys() if isinstance(value, dict) else value or [])
+                nets = sorted(value.keys() if isinstance(value, dict) else value or [])
+                # ZimaOS stores ['default'] for a service that names none (store update tests on nas-main,
+                # 02.–10.11.2026) — the same network compose puts it on anyway.
+                if nets and nets != ["default"]:
+                    clean["networks"] = nets
+            elif key == "healthcheck" and isinstance(value, dict):
+                # ZimaOS stores durations the Go way ('1m0s' for '60s', measured 2026-11-02, soulsync on nas-main).
+                clean["healthcheck"] = {k: (_duration_seconds(v) if k in DURATION_KEYS else v)
+                                        for k, v in value.items()}
             elif key == "depends_on":
                 # Short list and long form mean the same thing; 'service_started'
                 # is docker's default. Comparing them raw would report a change

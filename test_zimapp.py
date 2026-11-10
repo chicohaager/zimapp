@@ -2206,6 +2206,28 @@ class UpdateReviewFindings(unittest.TestCase):
                   "x-casaos": {"icon": icon, "main": "app", "is_uncontrolled": False}}
         self.assertEqual(core.compose_diff(stored, sent), [])
 
+    def test_default_network_and_duration_spelling_are_no_difference(self):
+        # Store update tests on nas-main, 02.–10.11.2026: containers matched after 3 s, but update --apply
+        # waited 900 s and failed on 'services.craftsuite.networks: ['default'] != None' (6 runs) and
+        # 'services.soulsync.healthcheck.start_period: '1m0s' != '60s'' (2 runs).
+        sent = {"services": {"craftsuite": {"image": "c:1.0.3"},
+                             "soulsync": {"image": "s:2", "healthcheck": {"test": ["CMD", "true"], "start_period": "60s",
+                                                                           "interval": "30s", "timeout": "1m30s"}}}}
+        stored = {"services": {"craftsuite": {"image": "c:1.0.3", "networks": ["default"]},
+                               "soulsync": {"image": "s:2", "healthcheck": {"test": ["CMD", "true"], "start_period": "1m0s",
+                                                                             "interval": "30s", "timeout": "90s"}}}}
+        self.assertEqual(core.compose_diff(stored, sent), [])
+        self.assertEqual(core.compose_diff(dict(stored, services=dict(stored["services"], craftsuite={
+            "image": "c:1.0.3", "networks": {"default": None}})), sent), [])
+
+    def test_a_real_network_or_duration_change_is_still_a_difference(self):
+        sent = {"services": {"app": {"image": "x:2", "healthcheck": {"start_period": "60s"}}}}
+        other_net = {"services": {"app": {"image": "x:2", "networks": ["default", "backend"],
+                                          "healthcheck": {"start_period": "60s"}}}}
+        longer = {"services": {"app": {"image": "x:2", "healthcheck": {"start_period": "2m0s"}}}}
+        self.assertTrue(core.compose_diff(other_net, sent))
+        self.assertTrue(core.compose_diff(longer, sent))
+
     def test_a_real_label_or_flag_change_is_still_a_difference(self):
         icon = "http://h/logo.png"
         sent = {"services": {"app": {"image": "x:2"}}, "x-casaos": {"icon": icon}}
