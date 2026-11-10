@@ -334,6 +334,24 @@ class Validator(unittest.TestCase):
         problems, _ = core.validate(text)
         self.assertTrue(any("env_file" in p for p in problems))
 
+    def test_env_file_with_an_absolute_host_path_is_only_a_warning(self):
+        """An installed app can read a file ZimaOS keeps on the host.
+
+        Immich on nas-main was installed with env_file /var/lib/casaos/apps/immich/.env
+        (310 bytes, root, measured 2026-11-10). The blocker made `zimapp update`
+        refuse every image bump AND the rollback with the unchanged compose — the
+        Hermes rollback had already stopped the containers, Immich stayed down 24 h.
+        A relative .env still blocks (it never exists on the host, KB §5)."""
+        for form in ("env_file: /var/lib/casaos/apps/app/.env",
+                     "env_file:\n    - /var/lib/casaos/apps/app/.env"):
+            text = self._minimal().replace("image: nginx", "image: nginx\n    " + form)
+            problems, warnings = core.validate(text)
+            self.assertFalse(any("env_file" in p for p in problems), (form, problems))
+            self.assertTrue(any("/var/lib/casaos/apps/app/.env" in w for w in warnings), (form, warnings))
+        mixed = self._minimal().replace("image: nginx", "image: nginx\n    env_file:\n    - /abs/.env\n    - .env")
+        problems, _ = core.validate(mixed)
+        self.assertTrue(any("'.env'" in p for p in problems), problems)
+
     def test_duplicate_host_port_is_detected(self):
         doc = yaml.safe_load(self._minimal())
         doc["services"]["b"] = {"image": "x", "ports": [

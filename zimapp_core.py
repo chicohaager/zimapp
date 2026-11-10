@@ -1524,11 +1524,26 @@ def validate(text):
         if not svc.get("image"):
             problems.append(f"Service '{name}' has no 'image:'.")
         if svc.get("env_file"):
-            problems.append(
-                f"Service '{name}' refers to 'env_file' — a ZimaOS app is exactly ONE "
-                f"compose file, the referenced file does not exist on the host. "
-                f"Move the values into 'environment:'."
-            )
+            # A relative .env never exists on the host (KB §5). An absolute path can be a
+            # file ZimaOS keeps for an installed app (Immich on nas-main reads
+            # /var/lib/casaos/apps/immich/.env, measured 2026-11-10); blocking it made
+            # `zimapp update` refuse both the update and its own rollback.
+            entries = svc["env_file"] if isinstance(svc["env_file"], list) else [svc["env_file"]]
+            paths = [e.get("path") if isinstance(e, dict) else e for e in entries]
+            relative = [p for p in paths if not (isinstance(p, str) and p.startswith("/"))]
+            if relative:
+                problems.append(
+                    f"Service '{name}' refers to 'env_file' {', '.join(repr(p) for p in relative)} — "
+                    f"a ZimaOS app is exactly ONE compose file, the referenced file does not "
+                    f"exist on the host. Move the values into 'environment:'."
+                )
+            for p in paths:
+                if p not in relative:
+                    warnings.append(
+                        f"Service '{name}' reads env_file {p} from the host — zimapp cannot "
+                        f"check locally that it exists; fine for an installed app, not for a "
+                        f"package another host installs."
+                    )
 
         for p in svc.get("ports") or []:
             if isinstance(p, dict):
