@@ -1319,10 +1319,33 @@ comma → HTTP 400, period → HTTP 200.
 `zimapp` is not affected by this, because it always writes values with a period
 and validates that before sending.
 
+## Link tiles — a tile that always opens the same address
+
+An app tile builds its URL from the address the dashboard was opened with: open
+ZimaOS via the LAN IP and the tile opens the LAN IP. An app that is only reachable
+under one name (a Tailnet name served by `tailscale serve`, a reverse proxy domain,
+anything with passkeys bound to its hostname) needs a **link tile** instead:
+
+```bash
+python3 zimapp.py link list --host 192.168.50.100
+python3 zimapp.py link add "My App" https://node.example.ts.net:8447/ --icon icon.svg --host 192.168.50.100
+python3 zimapp.py link rm "My App" --host 192.168.50.100      # by name or numeric id
+```
+
+`--icon` takes a URL, a `data:` URI or a local image file (embedded as a `data:` URI,
+so the tile does not depend on a second server). A name that already exists is refused;
+`rm` refuses an unknown or ambiguous name before deleting anything.
+
+**ZimaOS 1.8.0:** links live in the dashboard database (`POST/GET/DELETE
+/v2/dashboard/links`, the calls the dashboard's own "add link" dialog makes). The
+1.7 recipe — appending to `/var/lib/casaos/1/link.json` — is written without error and
+shows nothing. That is why `add` and `rm` do not trust their own 200: they read the
+tile list (`/v2/dashboard/list`) back and fail if the link is not (or still) there.
+
 ## Tests
 
 ```bash
-python3 -m unittest -v test_zimapp     # 175 tests, without network and without host
+python3 -m unittest -v test_zimapp test_links    # without network and without host
 ```
 
 Every test pins down a rule that has caused trouble before. Whoever changes a
@@ -1350,7 +1373,8 @@ rule has to come by there.
 | `zimapp_core.py` | converter: fetch, detect, variables, rewrite, validate, API |
 | `zimapp_web.py` | HTTP server and JSON API of the web UI |
 | `static/` | UI (`index.html`, `app.js`, `styles.css` in the ZFW color scheme) |
-| `test_zimapp.py` | regression tests |
+| `zimapp_links.py` | link tiles on ZimaOS 1.8.0 (`zimapp.py link`) |
+| `test_zimapp.py`, `test_links.py` | regression tests |
 | `blueprints/` | tested recipes: pinned source, the values an app needs, expectations |
 | `invoiceninja.yml` | finished, verified Invoice Ninja app (hand-built — the converter cannot do this one) |
 | `soulsync.yml` | finished, verified SoulSync app (converted, then wired into ZimaOS' own media folders) |

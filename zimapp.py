@@ -20,6 +20,9 @@ Usage:
     zimapp.py update   my-webserver --blueprint my-webserver     # diff; --apply to apply
     zimapp.py drift                                              # has upstream moved?
     zimapp.py uninstall my-webserver --host 192.168.10.100
+    zimapp.py link list --host 192.168.10.100                   # dashboard link tiles (1.8.0)
+    zimapp.py link add "My App" https://node.example.ts.net:8447/ --icon icon.svg --host 192.168.10.100
+    zimapp.py link rm "My App" --host 192.168.10.100
 
 Credentials come from the environment (ZIMA_USER / ZIMA_PASS) or --user/--pass.
 """
@@ -527,6 +530,27 @@ def cmd_update(args):
     seed_notebook(args, args.name, text, user, password)
 
 
+def cmd_link(args):
+    """Link tiles: a tile that opens a fixed URL (e.g. an app's Tailnet address)."""
+    import zimapp_links as links
+    user, password = credentials(args)
+    token = core.login(args.host, user, password)
+    try:
+        if args.action == "list":
+            rows = links.list_links(args.host, token)
+            for r in rows:
+                print(f"{r.get('id'):>4}  {r.get('name')}  {r.get('url')}")
+            print(f"{len(rows)} link tile(s)")
+        elif args.action == "add":
+            res = links.add_link(args.host, token, args.name, args.url, args.icon or "")
+            print(f"added link {res['id']} {res['name']!r} -> {res['url']} (confirmed in the tile list)")
+        else:
+            res = links.remove_link(args.host, token, args.name)
+            print(f"removed link {res['id']} {res['name']!r} (gone from links and tile list)")
+    except links.LinkError as e:
+        die(str(e))
+
+
 def cmd_blueprints(args):
     """Show what is in the catalogue — including how stale the proof is."""
     entries = core.list_blueprints()
@@ -748,6 +772,17 @@ def main():
                     help="how long to wait for the change to actually arrive (seconds, default 180)")
     sp.add_argument("-o", "--out", help="also write the new compose to a file")
 
+    sp = sub.add_parser("link", help="dashboard link tiles (fixed URL), ZimaOS 1.8.0")
+    lsub = sp.add_subparsers(dest="action", required=True,
+                             parser_class=lambda **kw: argparse.ArgumentParser(parents=[common], **kw))
+    lsub.add_parser("list", help="list the link tiles")
+    la = lsub.add_parser("add", help="add a link tile and confirm it reaches the tile list")
+    la.add_argument("name")
+    la.add_argument("url", help="http(s) URL the tile opens")
+    la.add_argument("--icon", help="icon: URL, data: URI or a local image file (embedded)")
+    lr = lsub.add_parser("rm", help="remove a link tile by name or id")
+    lr.add_argument("name", help="name or numeric id")
+
     sub.add_parser("blueprints", help="list the tested blueprints")
 
     sp = sub.add_parser("drift", help="has upstream moved under the blueprints? (no ZimaOS host needed)")
@@ -770,7 +805,7 @@ def main():
     handler = {"convert": cmd_convert, "inspect": cmd_inspect, "generate": cmd_generate,
                "validate": cmd_validate, "install": cmd_install, "uninstall": cmd_uninstall,
                "update": cmd_update, "blueprints": cmd_blueprints, "verify": cmd_verify,
-               "drift": cmd_drift,
+               "drift": cmd_drift, "link": cmd_link,
                "serve": cmd_serve}[args.cmd]
     try:
         handler(args)
