@@ -2254,8 +2254,24 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertIn("db", problems[0])
         self.assertIn("no longer has that service", problems[0])
 
+    def test_a_run_once_service_that_exited_0_is_not_a_problem(self):
+        # MediaCMS 9.4.0 update test on .143, 13.11.2026: `migrations` is a run-once service
+        # (depends_on condition service_completed_successfully, exit 0). The check wanted
+        # state 'running' for it, waited 900 s and reported 'The app does not run the new definition'
+        # although everything else was up and healthy.
+        desired = {"services": {
+            "migrations": {"image": "m:1"},
+            "web": {"image": "m:1", "depends_on": {"migrations": {"condition": "service_completed_successfully"}}}}}
+        up = {"image": "m:1", "state": "running", "status": "Up", "exit_code": 0, "health": "", "id": "1"}
+        done = dict(up, state="exited", status="Exited (0) 15 minutes ago")
+        self.assertEqual(core.running_mismatch(desired, {"migrations": done, "web": up}), [])
+        # exit code != 0 is still a failure, and so is an ordinary service that exited
+        failed = dict(done, exit_code=1, status="Exited (1) 1 minute ago")
+        self.assertTrue(core.running_mismatch(desired, {"migrations": failed, "web": up}))
+        self.assertTrue(core.running_mismatch(desired, {"migrations": done, "web": dict(done)}))
+
     def test_a_digest_pinned_image_matches_the_name_the_api_reports(self):
-        # Immich update on nas-main, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
+        # Immich update on .143, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
         # containers API reports 'docker.io/valkey/valkey:9' (no digest) — update --apply failed and
         # Hermes rolled Immich back although redis ran exactly that image.
         pin = "valkey/valkey:9@sha256:3eeb09785cd61ec8e3be35f8804c8892080f3ca21934d628abc24ee4ed1698f6"

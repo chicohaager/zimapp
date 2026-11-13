@@ -2826,6 +2826,13 @@ def running_mismatch(desired, containers):
     """Which services do NOT run what the new compose says. [] means: they all do."""
     problems = []
     wanted = set((desired.get("services") or {}).keys())
+    # Services other services wait for to EXIT 0: they are meant to end up 'exited'.
+    run_once = set()
+    for svc in (desired.get("services") or {}).values():
+        deps = (svc or {}).get("depends_on")
+        if isinstance(deps, dict):
+            run_once |= {d for d, v in deps.items()
+                         if isinstance(v, dict) and v.get("condition") == "service_completed_successfully"}
     for service in sorted(set(containers) - wanted):
         # A service the new definition no longer has, whose container is still
         # up. Whether ZimaOS removes orphans has not been measured, so this is
@@ -2842,11 +2849,13 @@ def running_mismatch(desired, containers):
         have = _image_key(actual["image"])
         if "@" in want and "@" not in have:
             # The containers API reports 'docker.io/valkey/valkey:9' for a service pinned to
-            # 'valkey/valkey:9@sha256:…' (Immich on nas-main, 2026-11-10): it carries no digest, so
+            # 'valkey/valkey:9@sha256:…' (Immich on .143, 2026-11-10): it carries no digest, so
             # only name and tag can be compared — a reported different digest still mismatches.
             want = _image_key(want.split("@", 1)[0])
         if have != want:
             problems.append(f"{service}: runs {actual['image'] or '(none)'}, should run {want}")
+        elif actual["state"] == "exited" and not actual.get("exit_code") and service in run_once:
+            continue  # run-once service (depends_on: service_completed_successfully) that finished
         elif actual["state"] != "running":
             problems.append(f"{service}: state '{actual['state'] or '?'}' ({actual['status']})"
                             + (f", exit code {actual['exit_code']}" if actual.get("exit_code") else ""))
