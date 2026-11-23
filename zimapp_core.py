@@ -2882,6 +2882,18 @@ def not_recreated(previous_ids, containers, services):
             if previous_ids.get(s) and (containers.get(s) or {}).get("id") == previous_ids[s]]
 
 
+def _zimaos_marked_uncontrolled(change):
+    """True for `x-casaos.is_uncontrolled` turned on by ZimaOS itself during the update.
+
+    A PUT on a store app makes ZimaOS store `is_uncontrolled: true`, whatever the
+    compose said (measured 2026-11-23 on .143, big-bear-dozzle: sent false, stored
+    true, containers matched; update and its rollback each waited 900 s and failed).
+    Only that direction is ZimaOS's doing — a requested `true` must still arrive.
+    """
+    return (change["path"] == "x-casaos.is_uncontrolled"
+            and change["installed"] is True and change["desired"] in (None, False))
+
+
 def wait_for_update(host, name, desired, user=None, password=None, token=None,
                     timeout=180, interval=3, on_progress=None,
                     previous_ids=None, recreate=()):
@@ -2915,7 +2927,7 @@ def wait_for_update(host, name, desired, user=None, password=None, token=None,
     waited, remaining, problems, status = 0, [], [], None
     while True:
         current, status, token = installed_compose(host, name, token=token)
-        remaining = compose_diff(current, desired)
+        remaining = [c for c in compose_diff(current, desired) if not _zimaos_marked_uncontrolled(c)]
         try:
             containers, token = running_containers(host, name, token=token)
             problems = running_mismatch(desired, containers)

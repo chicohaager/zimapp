@@ -2168,6 +2168,34 @@ class UpdateCompletionSignal(unittest.TestCase):
         self.assertFalse(result["applied"])
         self.assertIn("no container at all", result["running_problems"][0])
 
+    def test_zimaos_marking_a_store_app_uncontrolled_does_not_block_applied(self):
+        """Measured 2026-11-23 on .143 (big-bear-dozzle v11.4.3 -> v11.5.0): the compose sent
+        carried `is_uncontrolled: false` (read back from the installation at 07:12), the PUT
+        made ZimaOS store `true`, the containers matched — and update waited 900 s and failed
+        on 'x-casaos.is_uncontrolled: True != None'. The rollback failed the same way."""
+        desired = {"services": {"app": {"image": "demo/app:2.0"}},
+                   "x-casaos": {"main": "app", "is_uncontrolled": False}}
+        stored = {"services": {"app": {"image": "demo/app:2.0"}},
+                  "x-casaos": {"main": "app", "is_uncontrolled": True}}
+        core.installed_compose = lambda *a, **kw: (stored, "running(1)", "token")
+        core.running_containers = lambda *a, **kw: (
+            {"app": {"image": "demo/app:2.0", "state": "running", "status": "Up 3 seconds",
+                     "exit_code": 0, "health": "", "id": "def"}}, "token")
+        result = core.wait_for_update("h", "demo", desired, token="token", timeout=6, interval=3)
+        self.assertTrue(result["applied"], result)
+
+    def test_an_uncontrolled_flag_that_was_asked_for_must_still_arrive(self):
+        desired = {"services": {"app": {"image": "demo/app:2.0"}},
+                   "x-casaos": {"main": "app", "is_uncontrolled": True}}
+        stored = {"services": {"app": {"image": "demo/app:2.0"}}, "x-casaos": {"main": "app"}}
+        core.installed_compose = lambda *a, **kw: (stored, "running(1)", "token")
+        core.running_containers = lambda *a, **kw: (
+            {"app": {"image": "demo/app:2.0", "state": "running", "status": "Up 3 seconds",
+                     "exit_code": 0, "health": "", "id": "def"}}, "token")
+        result = core.wait_for_update("h", "demo", desired, token="token", timeout=3, interval=3)
+        self.assertFalse(result["applied"])
+        self.assertEqual([c["path"] for c in result["remaining"]], ["x-casaos.is_uncontrolled"])
+
 
 
 
