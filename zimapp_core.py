@@ -2854,8 +2854,12 @@ def running_mismatch(desired, containers):
             want = _image_key(want.split("@", 1)[0])
         if have != want:
             problems.append(f"{service}: runs {actual['image'] or '(none)'}, should run {want}")
-        elif actual["state"] == "exited" and not actual.get("exit_code") and service in run_once:
-            continue  # run-once service (depends_on: service_completed_successfully) that finished
+        elif (actual["state"] == "exited" and not actual.get("exit_code")
+              and (service in run_once
+                   or str((svc or {}).get("restart") or "").startswith("on-failure"))):
+            # run-once service that finished: waited for with service_completed_successfully, or
+            # restart: on-failure (Pterodactyl `provision`), which Docker does not restart after exit 0
+            continue
         elif actual["state"] != "running":
             problems.append(f"{service}: state '{actual['state'] or '?'}' ({actual['status']})"
                             + (f", exit code {actual['exit_code']}" if actual.get("exit_code") else ""))

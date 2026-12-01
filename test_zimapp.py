@@ -2298,6 +2298,21 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertTrue(core.running_mismatch(desired, {"migrations": failed, "web": up}))
         self.assertTrue(core.running_mismatch(desired, {"migrations": done, "web": dict(done)}))
 
+    def test_a_restart_on_failure_service_that_exited_0_is_not_a_problem(self):
+        # Pterodactyl 1.15.3 update test on .143, 01.12.2026: `provision` is a one-shot
+        # (restart: on-failure, no service waits for it with service_completed_successfully)
+        # that ends with exit 0. The check waited 900 s for state 'running'.
+        desired = {"services": {
+            "provision": {"image": "p:2", "restart": "on-failure"},
+            "panel": {"image": "p:2", "restart": "unless-stopped"}}}
+        up = {"image": "p:2", "state": "running", "status": "Up", "exit_code": 0, "health": "", "id": "1"}
+        done = dict(up, state="exited", status="Exited (0) 15 minutes ago")
+        self.assertEqual(core.running_mismatch(desired, {"provision": done, "panel": up}), [])
+        failed = dict(done, exit_code=1, status="Exited (1) 1 minute ago")
+        self.assertTrue(core.running_mismatch(desired, {"provision": failed, "panel": up}))
+        # a service that is meant to stay up (unless-stopped) and exited 0 is still a problem
+        self.assertTrue(core.running_mismatch(desired, {"provision": done, "panel": dict(done)}))
+
     def test_a_digest_pinned_image_matches_the_name_the_api_reports(self):
         # Immich update on .143, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
         # containers API reports 'docker.io/valkey/valkey:9' (no digest) — update --apply failed and
