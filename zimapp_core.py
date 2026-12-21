@@ -2497,6 +2497,9 @@ def normalize_for_compare(doc):
                                            for k, v in value.items()}
                 else:
                     clean["depends_on"] = {str(k): "service_started" for k in value or []}
+            elif key == "mem_limit":
+                # ZimaOS stores bytes: 'mem_limit: 1g' came back as '1073741824' (a ZimaCube Pro, 21.12.2026)
+                clean["mem_limit"] = _memory_bytes(value)
             elif key == "deploy":
                 # Only memory and cpus need levelling (ZimaOS stores bytes and
                 # adds an empty 'placement'). Everything else in deploy —
@@ -2856,9 +2859,12 @@ def running_mismatch(desired, containers):
             problems.append(f"{service}: runs {actual['image'] or '(none)'}, should run {want}")
         elif (actual["state"] == "exited" and not actual.get("exit_code")
               and (service in run_once
-                   or str((svc or {}).get("restart") or "").startswith("on-failure"))):
+                   or str((svc or {}).get("restart") or "").startswith("on-failure")
+                   or (svc or {}).get("restart") in ("no", False))):
             # run-once service that finished: waited for with service_completed_successfully, or
-            # restart: on-failure (Pterodactyl `provision`), which Docker does not restart after exit 0
+            # restart: on-failure (Pterodactyl `provision`), which Docker does not restart after exit 0,
+            # or an explicit restart: "no" (ERPNext `create-site`, 21.12.2026; YAML `no` parses to
+            # False). A service WITHOUT a restart key is not declared one-shot and is still reported.
             continue
         elif actual["state"] != "running":
             problems.append(f"{service}: state '{actual['state'] or '?'}' ({actual['status']})"

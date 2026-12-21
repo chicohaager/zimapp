@@ -2313,6 +2313,33 @@ class UpdateReviewFindings(unittest.TestCase):
         # a service that is meant to stay up (unless-stopped) and exited 0 is still a problem
         self.assertTrue(core.running_mismatch(desired, {"provision": done, "panel": dict(done)}))
 
+    def test_a_restart_no_service_that_exited_0_is_not_a_problem(self):
+        # ERPNext on a ZimaCube Pro, 21.12.2026: adding one service with `update --apply` ended in
+        # "does not run the new definition" because `create-site` (restart: "no", exit 0, untouched by
+        # the update) was 'exited' — Docker never restarts such a service, it has finished.
+        desired = {"services": {
+            "create-site": {"image": "e:16", "restart": "no"},
+            "setup": {"image": "e:16", "restart": False},          # YAML `restart: no` parses to False
+            "web": {"image": "e:16", "restart": "unless-stopped"},
+            "plain": {"image": "e:16"}}}                          # no restart key: not a declared one-shot
+        up = {"image": "e:16", "state": "running", "status": "Up", "exit_code": 0, "health": "", "id": "1"}
+        done = dict(up, state="exited", status="Exited (0) 2 minutes ago")
+        self.assertEqual(core.running_mismatch(desired, {"create-site": done, "setup": done, "web": up, "plain": up}), [])
+        failed = dict(done, exit_code=1, status="Exited (1) 1 minute ago")
+        self.assertTrue(core.running_mismatch(desired, {"create-site": failed, "setup": done, "web": up, "plain": up}))
+        # a long-running service that stopped is still reported, with or without a restart key
+        self.assertTrue(core.running_mismatch(desired, {"create-site": done, "setup": done, "web": dict(done), "plain": up}))
+        self.assertTrue(core.running_mismatch(desired, {"create-site": done, "setup": done, "web": up, "plain": dict(done)}))
+
+    def test_mem_limit_in_short_form_is_no_difference(self):
+        # ZimaCube Pro 21.12.2026: sent `mem_limit: 1g`, ZimaOS stored '1073741824' — update waited
+        # 180 s and reported "Stored compose still differs" although the container ran with 1 GiB.
+        stored = {"services": {"app": {"mem_limit": "1073741824"}}}
+        self.assertEqual(core.compose_diff(stored, {"services": {"app": {"mem_limit": "1g"}}}), [])
+        self.assertEqual(core.compose_diff(stored, {"services": {"app": {"mem_limit": 1073741824}}}), [])
+        # a real change still shows
+        self.assertTrue(core.compose_diff(stored, {"services": {"app": {"mem_limit": "2g"}}}))
+
     def test_a_digest_pinned_image_matches_the_name_the_api_reports(self):
         # Immich update on .143, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
         # containers API reports 'docker.io/valkey/valkey:9' (no digest) — update --apply failed and
