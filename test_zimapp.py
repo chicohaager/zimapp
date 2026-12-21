@@ -2226,7 +2226,7 @@ class UpdateReviewFindings(unittest.TestCase):
     def test_what_zimaos_adds_on_update_is_no_difference(self):
         # Measured 2026-10-19 on nas-main (casadrop 2.5.1 -> 2.5.3): after the PUT the stored compose
         # had `is_uncontrolled: false` and the app icon as a label on a service that had none.
-        icon = "http://192.168.50.23:8086/static/logo.png"
+        icon = "http://192.168.10.100:8086/static/logo.png"
         sent = {"services": {"app": {"image": "x:2", "labels": {"icon": icon}}, "clamav": {"image": "c:1"}},
                 "x-casaos": {"icon": icon, "main": "app"}}
         stored = {"services": {"app": {"image": "x:2", "labels": {"icon": icon}},
