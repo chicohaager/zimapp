@@ -1327,9 +1327,9 @@ under one name (a Tailnet name served by `tailscale serve`, a reverse proxy doma
 anything with passkeys bound to its hostname) needs a **link tile** instead:
 
 ```bash
-python3 zimapp.py link list --host 192.168.50.100
-python3 zimapp.py link add "My App" https://node.example.ts.net:8447/ --icon icon.svg --host 192.168.50.100
-python3 zimapp.py link rm "My App" --host 192.168.50.100      # by name or numeric id
+python3 zimapp.py link list --host 192.168.10.100
+python3 zimapp.py link add "My App" https://node.example.ts.net:8447/ --icon icon.svg --host 192.168.10.100
+python3 zimapp.py link rm "My App" --host 192.168.10.100      # by name or numeric id
 ```
 
 `--icon` takes a URL, a `data:` URI or a local image file (embedded as a `data:` URI,
