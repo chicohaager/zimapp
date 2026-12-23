@@ -2852,7 +2852,7 @@ def running_mismatch(desired, containers):
         have = _image_key(actual["image"])
         if "@" in want and "@" not in have:
             # The containers API reports 'docker.io/valkey/valkey:9' for a service pinned to
-            # 'valkey/valkey:9@sha256:…' (Immich on .143, 2026-11-10): it carries no digest, so
+            # 'valkey/valkey:9@sha256:…' (Immich on the test NAS, 2026-11-10): it carries no digest, so
             # only name and tag can be compared — a reported different digest still mismatches.
             want = _image_key(want.split("@", 1)[0])
         if have != want:
@@ -2896,7 +2896,7 @@ def _zimaos_marked_uncontrolled(change):
     """True for `x-casaos.is_uncontrolled` turned on by ZimaOS itself during the update.
 
     A PUT on a store app makes ZimaOS store `is_uncontrolled: true`, whatever the
-    compose said (measured 2026-11-23 on .143, big-bear-dozzle: sent false, stored
+    compose said (measured 2026-11-23 on the test NAS, big-bear-dozzle: sent false, stored
     true, containers matched; update and its rollback each waited 900 s and failed).
     Only that direction is ZimaOS's doing — a requested `true` must still arrive.
     """

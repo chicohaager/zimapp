@@ -9,7 +9,7 @@ FROM python:3.12-alpine
 
 # PyYAML is the only dependency. --no-cache keeps the image small and skips the
 # wheel build (alpine has a matching musl wheel).
-RUN pip install --no-cache-dir pyyaml==6.0.2
+RUN pip install --no-cache-dir pyyaml==6.0.5
 
 WORKDIR /app
 COPY zimapp.py zimapp_core.py zimapp_web.py zimapp_links.py ./

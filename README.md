@@ -87,18 +87,15 @@ Tile "zimapp" in the grid, WebUI on port 8790. It is an ordinary compose file,
 so `docker compose -f zimapp-zimaos.yml up -d` works on any other machine too —
 the `x-casaos` block is simply ignored there.
 
-The image is `chicohaager/zimapp:2.0.0` (`:latest` follows it). For a look
+The image is `chicohaager/zimapp:2.1.0` (`:latest` follows it). For a look
 without ZimaOS, and without publishing anything to the network:
 
 ```bash
 docker run --rm -p 127.0.0.1:8790:8790 chicohaager/zimapp:latest
 ```
 
-⚠️ **`update`, `drift` and the three framework checks are in `main`, not yet in
-the released `2.0.0` image.** Whoever installs the image above gets the state of
-the tag — the *Compare with installation* button is not in it. From a checkout
-everything described here is there; the UI says `v2.1-dev` instead of `v2.0` so
-the two cannot be confused.
+`update`, `drift`, `link` and the framework checks are in the image since
+`2.1.0`; `2.0.0` does not have them. The UI shows the version it runs.
 
 The bind mount in it is where **Save as blueprint** writes; ZimaOS creates the
 directory on first install (measured 2026-07-21: `root:root`, mode 777, so the

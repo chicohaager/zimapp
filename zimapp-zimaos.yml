@@ -10,7 +10,7 @@
 #     that tile and not on the one next to it), UI answering on its port.
 #   - verbatim, as the file stands here, applied to the running installation
 #     with `zimapp.py update zimapp --file zimapp-zimaos.yml --apply`. The
-#     container came up on chicohaager/zimapp:2.0.0, /DATA/AppData/zimapp/
+#     container came up on chicohaager/zimapp:2.0.0 (the image of that day), /DATA/AppData/zimapp/
 #     survived, and the app never left the grid.
 #
 # Install it with zimapp (from a checkout of this repository):
@@ -33,7 +33,7 @@
 name: zimapp
 services:
   app:
-    image: chicohaager/zimapp:2.0.0
+    image: chicohaager/zimapp:2.1.0
     environment:
     - ZIMAPP_BLUEPRINT_DIR=/blueprints
     - TZ=Europe/Berlin

@@ -2169,7 +2169,7 @@ class UpdateCompletionSignal(unittest.TestCase):
         self.assertIn("no container at all", result["running_problems"][0])
 
     def test_zimaos_marking_a_store_app_uncontrolled_does_not_block_applied(self):
-        """Measured 2026-11-23 on .143 (big-bear-dozzle v11.4.3 -> v11.5.0): the compose sent
+        """Measured 2026-11-23 on the test NAS (big-bear-dozzle v11.4.3 -> v11.5.0): the compose sent
         carried `is_uncontrolled: false` (read back from the installation at 07:12), the PUT
         made ZimaOS store `true`, the containers matched — and update waited 900 s and failed
         on 'x-casaos.is_uncontrolled: True != None'. The rollback failed the same way."""
@@ -2283,7 +2283,7 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertIn("no longer has that service", problems[0])
 
     def test_a_run_once_service_that_exited_0_is_not_a_problem(self):
-        # MediaCMS 9.4.0 update test on .143, 13.11.2026: `migrations` is a run-once service
+        # MediaCMS 9.4.0 update test on the test NAS, 13.11.2026: `migrations` is a run-once service
         # (depends_on condition service_completed_successfully, exit 0). The check wanted
         # state 'running' for it, waited 900 s and reported 'The app does not run the new definition'
         # although everything else was up and healthy.
@@ -2299,7 +2299,7 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertTrue(core.running_mismatch(desired, {"migrations": done, "web": dict(done)}))
 
     def test_a_restart_on_failure_service_that_exited_0_is_not_a_problem(self):
-        # Pterodactyl 1.15.3 update test on .143, 01.12.2026: `provision` is a one-shot
+        # Pterodactyl 1.15.3 update test on the test NAS, 01.12.2026: `provision` is a one-shot
         # (restart: on-failure, no service waits for it with service_completed_successfully)
         # that ends with exit 0. The check waited 900 s for state 'running'.
         desired = {"services": {
@@ -2341,7 +2341,7 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertTrue(core.compose_diff(stored, {"services": {"app": {"mem_limit": "2g"}}}))
 
     def test_a_digest_pinned_image_matches_the_name_the_api_reports(self):
-        # Immich update on .143, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
+        # Immich update on the test NAS, 10.11.2026: compose has 'valkey/valkey:9@sha256:3eeb…', the ZimaOS
         # containers API reports 'docker.io/valkey/valkey:9' (no digest) — update --apply failed and
         # Hermes rolled Immich back although redis ran exactly that image.
         pin = "valkey/valkey:9@sha256:3eeb09785cd61ec8e3be35f8804c8892080f3ca21934d628abc24ee4ed1698f6"
