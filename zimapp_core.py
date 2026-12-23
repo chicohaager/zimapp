@@ -331,7 +331,7 @@ VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?]([^}]*))?\}")
 REF_RE = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-?][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 # The variables the ZimaOS install API fills in itself, bare or braced, and
-# case-sensitive ($appid arrives empty). Measured 2026-10-12 on nas-test,
+# case-sensitive ($appid arrives empty). Measured 2026-10-12 on the second test NAS,
 # v1.8.0-beta2, with a throwaway app and `docker inspect`: TZ = the host zone,
 # PUID/PGID = 1000, AppID = the app name (also in a volume source). Everything
 # else arrives EMPTY — including $PORT, $DATA_DIR and $APP_DATA_DIR, which the
@@ -1333,7 +1333,7 @@ def dollar_findings(doc, limit=3):
     Doubling the escape ('$$$$') repairs the ZimaOS path and breaks a plain
     'docker compose up', so the only value that is right on both is one without
     a '$' at all. Same for a generated password that happens to contain one.
-    Re-measured 2026-10-12 on v1.8.0-beta2 (nas-test): 'a$$b' arrived as 'a'.
+    Re-measured 2026-10-12 on v1.8.0-beta2 (the second test NAS): 'a$$b' arrived as 'a'.
 
     A variable reference ($TZ, ${TAG}) is not a literal — validate() judges
     those on their own, so they are not reported twice.
@@ -1525,7 +1525,7 @@ def validate(text):
             problems.append(f"Service '{name}' has no 'image:'.")
         if svc.get("env_file"):
             # A relative .env never exists on the host (KB §5). An absolute path can be a
-            # file ZimaOS keeps for an installed app (Immich on nas-main reads
+            # file ZimaOS keeps for an installed app (Immich on the test NAS reads
             # /var/lib/casaos/apps/immich/.env, measured 2026-11-10); blocking it made
             # `zimapp update` refuse both the update and its own rollback.
             entries = svc["env_file"] if isinstance(svc["env_file"], list) else [svc["env_file"]]
@@ -2451,7 +2451,7 @@ def normalize_for_compare(doc):
     shows changes that someone actually made — not the storage format.
     """
     doc = doc or {}
-    # `is_uncontrolled: false` writes ZimaOS itself on an update (measured 2026-10-19, casadrop on nas-main);
+    # `is_uncontrolled: false` writes ZimaOS itself on an update (measured 2026-10-19, casadrop on the test NAS);
     # true is a real setting and stays.
     x_casaos = {k: v for k, v in (doc.get("x-casaos") or {}).items()
                 if k not in X_CASAOS_ADDED_BY_ZIMAOS and not (k == "is_uncontrolled" and v is False)}
@@ -2479,12 +2479,12 @@ def normalize_for_compare(doc):
                 clean["volumes"] = sorted(_volume_key(v) for v in value or [])
             elif key == "networks":
                 nets = sorted(value.keys() if isinstance(value, dict) else value or [])
-                # ZimaOS stores ['default'] for a service that names none (store update tests on nas-main,
+                # ZimaOS stores ['default'] for a service that names none (store update tests on the test NAS,
                 # 02.–10.11.2026) — the same network compose puts it on anyway.
                 if nets and nets != ["default"]:
                     clean["networks"] = nets
             elif key == "healthcheck" and isinstance(value, dict):
-                # ZimaOS stores durations the Go way ('1m0s' for '60s', measured 2026-11-02, soulsync on nas-main).
+                # ZimaOS stores durations the Go way ('1m0s' for '60s', measured 2026-11-02, soulsync on the test NAS).
                 clean["healthcheck"] = {k: (_duration_seconds(v) if k in DURATION_KEYS else v)
                                         for k, v in value.items()}
             elif key == "depends_on":
@@ -2550,7 +2550,7 @@ def fill_zimaos_variables(desired, installed):
     reference — so a compose that says 'TZ=$TZ' would differ from its own
     installed copy forever, and wait_for_update would never report it applied.
     The update path needs the same, for a harder reason: an update (PUT) does
-    NOT substitute — measured 2026-10-12, nas-test, v1.8.0-beta2: after a PUT the
+    NOT substitute — measured 2026-10-12, the second test NAS, v1.8.0-beta2: after a PUT the
     container ran with the literal 'TZ=$TZ' and 'PUID=${PUID}'. See
     text_for_update().
 
@@ -2882,7 +2882,7 @@ def not_recreated(previous_ids, containers, services):
     """Services from `services` still running the container they ran before.
 
     Needed because neither the stored compose nor the image can witness an
-    environment-only change: measured 2026-10-12 (nas-test), the stored compose
+    environment-only change: measured 2026-10-12 (the second test NAS), the stored compose
     showed MARK=v3 and the image matched while the container still ran MARK=v2;
     the new one started seconds later. A new container ID is the witness.
     """

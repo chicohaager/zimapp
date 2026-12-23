@@ -337,7 +337,7 @@ class Validator(unittest.TestCase):
     def test_env_file_with_an_absolute_host_path_is_only_a_warning(self):
         """An installed app can read a file ZimaOS keeps on the host.
 
-        Immich on nas-main was installed with env_file /var/lib/casaos/apps/immich/.env
+        Immich on the test NAS was installed with env_file /var/lib/casaos/apps/immich/.env
         (310 bytes, root, measured 2026-11-10). The blocker made `zimapp update`
         refuse every image bump AND the rollback with the unchanged compose — the
         Hermes rollback had already stopped the containers, Immich stayed down 24 h.
@@ -366,7 +366,7 @@ class Validator(unittest.TestCase):
 
 
 class ZimaosVariables(unittest.TestCase):
-    """What the install API substitutes, measured 2026-10-12 on nas-test (v1.8.0-beta2).
+    """What the install API substitutes, measured 2026-10-12 on the second test NAS (v1.8.0-beta2).
 
     A throwaway app carried every form below; `docker inspect` showed TZ, PUID,
     PGID and AppID filled in, everything else empty — ${FOO:-bar} included.
@@ -492,7 +492,7 @@ class ZimaosVariables(unittest.TestCase):
 
 
 class SingleFileMounts(unittest.TestCase):
-    """Measured 2026-10-12 on nas-test: './nginx.conf:/etc/nginx/nginx.conf' became the
+    """Measured 2026-10-12 on the second test NAS: './nginx.conf:/etc/nginx/nginx.conf' became the
     directory /DATA/AppData/filemount/nginx-conf, and the container stayed
     'created' with "Are you trying to mount a directory onto a file"."""
 
@@ -2224,7 +2224,7 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertEqual(core.compose_diff(stored, sent), [])
 
     def test_what_zimaos_adds_on_update_is_no_difference(self):
-        # Measured 2026-10-19 on nas-main (casadrop 2.5.1 -> 2.5.3): after the PUT the stored compose
+        # Measured 2026-10-19 on the test NAS (casadrop 2.5.1 -> 2.5.3): after the PUT the stored compose
         # had `is_uncontrolled: false` and the app icon as a label on a service that had none.
         icon = "http://192.168.10.100:8086/static/logo.png"
         sent = {"services": {"app": {"image": "x:2", "labels": {"icon": icon}}, "clamav": {"image": "c:1"}},
@@ -2235,7 +2235,7 @@ class UpdateReviewFindings(unittest.TestCase):
         self.assertEqual(core.compose_diff(stored, sent), [])
 
     def test_default_network_and_duration_spelling_are_no_difference(self):
-        # Store update tests on nas-main, 02.–10.11.2026: containers matched after 3 s, but update --apply
+        # Store update tests on the test NAS, 02.–10.11.2026: containers matched after 3 s, but update --apply
         # waited 900 s and failed on 'services.craftsuite.networks: ['default'] != None' (6 runs) and
         # 'services.soulsync.healthcheck.start_period: '1m0s' != '60s'' (2 runs).
         sent = {"services": {"craftsuite": {"image": "c:1.0.3"},
