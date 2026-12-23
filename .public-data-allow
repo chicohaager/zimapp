@@ -1,0 +1,3 @@
+# /home/mediacms.io is the application folder inside the upstream MediaCMS image, not a user of this machine.
+README.md:/home/mediacms.io
+mediacms.yml:/home/mediacms.io
